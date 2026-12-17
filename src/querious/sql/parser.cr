@@ -7,7 +7,7 @@ module Querious
     class Parser
       CLAUSE_KEYWORDS = Set{
         "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET",
-        "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "ON",
+        "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "ON",
         "UNION", "INTERSECT", "EXCEPT", "WHEN", "THEN", "ELSE", "END",
         "AND", "OR", "ASC", "DESC", "NULLS", "EMIT",
       }
@@ -74,7 +74,33 @@ module Querious
           end
         end
 
-        select_stmt = parse_select
+        left_query : Query? = nil
+        select_stmt = if consume?(TokenKind::LParen)
+                        sub = parse_query
+                        expect(TokenKind::RParen)
+                        left_query = sub
+                        sub.select
+                      else
+                        parse_select
+                      end
+
+        set_ops = [] of SetOpBranch
+        while (op_kind = parse_set_op_kind?)
+          all = if consume_keyword?("ALL")
+                  true
+                else
+                  consume_keyword?("DISTINCT")
+                  false
+                end
+          right_q = if consume?(TokenKind::LParen)
+                      sub = parse_query
+                      expect(TokenKind::RParen)
+                      sub
+                    else
+                      Query.new(parse_select)
+                    end
+          set_ops << SetOpBranch.new(op_kind, all, right_q)
+        end
 
         order_by = [] of OrderByItem
         if consume_keyword?("ORDER")
@@ -133,11 +159,39 @@ module Querious
           end
         end
 
-        Query.new(select_stmt, ctes: ctes, order_by: order_by, limit: limit, offset: offset, emit_mode: emit_mode)
+        Query.new(
+          select_stmt,
+          ctes: ctes,
+          order_by: order_by,
+          limit: limit,
+          offset: offset,
+          emit_mode: emit_mode,
+          set_ops: set_ops,
+          left_query: left_query,
+        )
+      end
+
+      private def parse_set_op_kind? : SetOpKind?
+        if consume_keyword?("UNION")
+          SetOpKind::Union
+        elsif consume_keyword?("INTERSECT")
+          SetOpKind::Intersect
+        elsif consume_keyword?("EXCEPT")
+          SetOpKind::Except
+        else
+          nil
+        end
       end
 
       private def parse_select : Select
         expect_keyword("SELECT")
+
+        distinct = if consume_keyword?("DISTINCT")
+                     true
+                   else
+                     consume_keyword?("ALL")
+                     false
+                   end
 
         projection = [] of SelectItem
         loop do
@@ -149,8 +203,15 @@ module Querious
         joins = [] of JoinClause
         if consume_keyword?("FROM")
           from = parse_table_factor
-          while (join = parse_optional_join)
-            joins << join
+          loop do
+            if join = parse_optional_join
+              joins << join
+            elsif consume?(TokenKind::Comma)
+              rhs = parse_table_factor
+              joins << JoinClause.new(JoinType::Inner, rhs, nil, cross: true)
+            else
+              break
+            end
           end
         end
 
@@ -174,6 +235,7 @@ module Querious
           selection: selection,
           group_by: group_by,
           having: having,
+          distinct: distinct,
         )
       end
 
@@ -207,6 +269,15 @@ module Querious
         if @dialect.supports_streaming_keywords? && peek(1).kind.l_paren? &&
            (current.keyword?("TUMBLE") || current.keyword?("HOP"))
           return parse_window_tvf
+        end
+
+        # Table-valued `UNNEST(expr) [AS alias]`
+        if current.keyword?("UNNEST") && peek(1).kind.l_paren?
+          advance # UNNEST
+          expect(TokenKind::LParen)
+          inner_expr = parse_expr
+          expect(TokenKind::RParen)
+          return UnnestTable.new(inner_expr, parse_optional_alias)
         end
 
         parts = [expect_ident("table name")]
@@ -262,6 +333,12 @@ module Querious
       end
 
       private def parse_optional_join : JoinClause?
+        if consume_keyword?("CROSS")
+          expect_keyword("JOIN")
+          relation = parse_table_factor
+          return JoinClause.new(JoinType::Inner, relation, nil, cross: true)
+        end
+
         join_type = if consume_keyword?("JOIN")
                       JoinType::Inner
                     elsif consume_keyword?("INNER")
@@ -294,7 +371,7 @@ module Querious
         relation = parse_table_factor
         expect_keyword("ON")
         condition = parse_expr
-        JoinClause.new(join_type, relation, condition)
+        JoinClause.new(join_type, relation, condition, cross: false)
       end
 
       private def parse_optional_alias : String?
@@ -355,6 +432,45 @@ module Querious
             next
           end
 
+          # Postfix `[NOT] LIKE / ILIKE pattern [ESCAPE esc]`
+          if (current.keyword?("LIKE") || current.keyword?("ILIKE") ||
+             (current.keyword?("NOT") && (peek(1).keyword?("LIKE") || peek(1).keyword?("ILIKE")))) && 40 >= min_prec
+            negated = consume_keyword?("NOT")
+            case_insensitive = consume_keyword?("ILIKE")
+            expect_keyword("LIKE") unless case_insensitive
+            pattern = parse_expr(41)
+            escape : Char? = '\\'
+            if consume_keyword?("ESCAPE")
+              esc_tok = expect(TokenKind::StringLiteral)
+              escape = esc_tok.text.empty? ? nil : esc_tok.text[0]
+            end
+            left = SqlLike.new(left, pattern, case_insensitive: case_insensitive, negated: negated, escape: escape)
+            next
+          end
+
+          # Postfix `[NOT] IN (list | subquery)`
+          if (current.keyword?("IN") || (current.keyword?("NOT") && peek(1).keyword?("IN"))) && 40 >= min_prec
+            negated = consume_keyword?("NOT")
+            expect_keyword("IN")
+            expect(TokenKind::LParen)
+            if current.keyword?("SELECT") || current.keyword?("WITH")
+              sub = parse_query
+              expect(TokenKind::RParen)
+              left = SqlInSubquery.new(left, sub, negated: negated)
+            else
+              items = [] of SqlExpr
+              unless current.kind.r_paren?
+                loop do
+                  items << parse_expr
+                  break unless consume?(TokenKind::Comma)
+                end
+              end
+              expect(TokenKind::RParen)
+              left = SqlInList.new(left, items, negated: negated)
+            end
+            next
+          end
+
           op_info = infix_op(current)
           break unless op_info
           op, prec = op_info
@@ -372,12 +488,32 @@ module Querious
         tok = current
 
         if consume?(TokenKind::LParen)
+          if current.keyword?("SELECT") || current.keyword?("WITH")
+            sub = parse_query
+            expect(TokenKind::RParen)
+            return SqlSubquery.new(sub)
+          end
           expr = parse_expr
           expect(TokenKind::RParen)
           return expr
         end
 
+        if current.keyword?("EXISTS")
+          advance
+          expect(TokenKind::LParen)
+          sub = parse_query
+          expect(TokenKind::RParen)
+          return SqlExists.new(sub, negated: false)
+        end
+
         if consume_keyword?("NOT")
+          if current.keyword?("EXISTS")
+            advance
+            expect(TokenKind::LParen)
+            sub = parse_query
+            expect(TokenKind::RParen)
+            return SqlExists.new(sub, negated: true)
+          end
           return SqlUnary.new(SqlUnaryOp::Not, parse_expr(30))
         end
 
@@ -436,12 +572,14 @@ module Querious
 
       private def parse_function_call(name : String) : SqlFunction
         wildcard = false
+        distinct = false
         args = [] of SqlExpr
         if consume?(TokenKind::Star)
           expect(TokenKind::RParen)
           wildcard = true
         else
           unless current.kind.r_paren?
+            distinct = consume_keyword?("DISTINCT")
             loop do
               args << parse_expr
               break unless consume?(TokenKind::Comma)
@@ -451,7 +589,7 @@ module Querious
         end
 
         over = consume_keyword?("OVER") ? parse_window_spec : nil
-        SqlFunction.new(name, args, wildcard: wildcard, over: over)
+        SqlFunction.new(name, args, wildcard: wildcard, over: over, distinct: distinct)
       end
 
       private def parse_window_spec : SqlWindowSpec
@@ -491,8 +629,48 @@ module Querious
           end
         end
 
+        frame : SqlWindowFrame? = nil
+        if current.keyword?("ROWS") || current.keyword?("RANGE")
+          units = consume_keyword?("ROWS") ? WindowFrameUnits::Rows : (expect_keyword("RANGE"); WindowFrameUnits::Range)
+          if consume_keyword?("BETWEEN")
+            start_b = parse_window_frame_bound
+            expect_keyword("AND")
+            end_b = parse_window_frame_bound
+            frame = SqlWindowFrame.new(units, start_b, end_b)
+          else
+            start_b = parse_window_frame_bound
+            end_b = WindowFrameBound.new(WindowFrameBoundKind::CurrentRow)
+            frame = SqlWindowFrame.new(units, start_b, end_b)
+          end
+        end
+
         expect(TokenKind::RParen)
-        SqlWindowSpec.new(part_by, order_by)
+        SqlWindowSpec.new(part_by, order_by, frame: frame)
+      end
+
+      private def parse_window_frame_bound : WindowFrameBound
+        if consume_keyword?("UNBOUNDED")
+          if consume_keyword?("PRECEDING")
+            WindowFrameBound.new(WindowFrameBoundKind::UnboundedPreceding)
+          elsif consume_keyword?("FOLLOWING")
+            WindowFrameBound.new(WindowFrameBoundKind::UnboundedFollowing)
+          else
+            raise ParseError.new("Expected PRECEDING or FOLLOWING after UNBOUNDED", current.span)
+          end
+        elsif consume_keyword?("CURRENT")
+          expect_keyword("ROW")
+          WindowFrameBound.new(WindowFrameBoundKind::CurrentRow)
+        else
+          tok = expect(TokenKind::IntLiteral)
+          offset = tok.text.to_i64
+          if consume_keyword?("PRECEDING")
+            WindowFrameBound.new(WindowFrameBoundKind::Preceding, offset)
+          elsif consume_keyword?("FOLLOWING")
+            WindowFrameBound.new(WindowFrameBoundKind::Following, offset)
+          else
+            raise ParseError.new("Expected PRECEDING or FOLLOWING after frame offset", current.span)
+          end
+        end
       end
 
       private def parse_cast_expr : SqlCast
