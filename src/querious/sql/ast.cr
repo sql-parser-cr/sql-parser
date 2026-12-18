@@ -283,11 +283,13 @@ module Querious
       getter partition_by : Array(SqlExpr)
       getter order_by : Array(OrderByItem)
       getter frame : SqlWindowFrame?
+      getter window_name : String?
 
       def initialize(
         @partition_by : Array(SqlExpr) = [] of SqlExpr,
         @order_by : Array(OrderByItem) = [] of OrderByItem,
         @frame : SqlWindowFrame? = nil,
+        @window_name : String? = nil,
       )
       end
     end

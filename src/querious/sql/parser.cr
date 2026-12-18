@@ -10,6 +10,7 @@ module Querious
         "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "NATURAL",
         "ON", "USING", "UNION", "INTERSECT", "EXCEPT", "WHEN", "THEN", "ELSE",
         "END", "AND", "OR", "ASC", "DESC", "NULLS", "EMIT", "FILTER", "OVER",
+        "WINDOW", "WITHIN",
       }
 
       @tokens : Array(Token)
@@ -526,6 +527,23 @@ module Querious
 
         having = consume_keyword?("HAVING") ? parse_expr : nil
 
+        if consume_keyword?("WINDOW")
+          named_windows = {} of String => SqlWindowSpec
+          loop do
+            wname = expect_ident("window name")
+            expect_keyword("AS")
+            named_windows[wname.downcase] = parse_window_spec
+            break unless consume?(TokenKind::Comma)
+          end
+          projection = projection.map do |item|
+            if item.is_a?(ExprItem)
+              ExprItem.new(resolve_named_windows(item.expr, named_windows), item.alias_name).as(SelectItem)
+            else
+              item
+            end
+          end
+        end
+
         Select.new(
           projection: projection,
           from: from,
@@ -535,6 +553,45 @@ module Querious
           having: having,
           distinct: distinct,
         )
+      end
+
+      private def resolve_named_windows(expr : SqlExpr, windows : Hash(String, SqlWindowSpec)) : SqlExpr
+        case expr
+        when SqlFunction
+          new_args = Array(SqlExpr).new(expr.args.size)
+          expr.args.each { |a| new_args << resolve_named_windows(a, windows) }
+          new_over = if ov = expr.over
+                       if wn = ov.window_name
+                         windows[wn.downcase]? || raise ParseError.new("Unknown WINDOW name #{wn.inspect}", current.span)
+                       else
+                         ov
+                       end
+                     else
+                       nil
+                     end
+          SqlFunction.new(expr.name, new_args, wildcard: expr.wildcard?, over: new_over, distinct: expr.distinct?, filter: expr.filter, order_by: expr.order_by)
+        when SqlBinary
+          SqlBinary.new(resolve_named_windows(expr.left, windows), expr.op, resolve_named_windows(expr.right, windows))
+        when SqlExtendedBinary
+          SqlExtendedBinary.new(resolve_named_windows(expr.left, windows), expr.op, resolve_named_windows(expr.right, windows))
+        when SqlUnary
+          SqlUnary.new(expr.op, resolve_named_windows(expr.expr, windows))
+        when SqlCast
+          SqlCast.new(resolve_named_windows(expr.expr, windows), expr.data_type)
+        when SqlIsNull
+          SqlIsNull.new(resolve_named_windows(expr.expr, windows), expr.negated?)
+        when SqlIsBool
+          SqlIsBool.new(resolve_named_windows(expr.expr, windows), expr.expected?, expr.negated?)
+        when SqlCase
+          new_branches = Array({SqlExpr, SqlExpr}).new(expr.branches.size)
+          expr.branches.each do |c, v|
+            new_branches << {resolve_named_windows(c, windows), resolve_named_windows(v, windows)}
+          end
+          new_else = expr.else_expr.try { |e| resolve_named_windows(e, windows) }
+          SqlCase.new(new_branches, new_else)
+        else
+          expr
+        end
       end
 
       private def parse_group_by_item : SqlExpr
@@ -1059,6 +1116,18 @@ module Querious
           return SqlFunction.new(name, [part_lit, source_expr])
         end
 
+        # Standard SQL `POSITION(substr IN str)` -> `strpos(str, substr)`
+        if name.upcase == "POSITION" && !current.kind.r_paren?
+          saved = @pos
+          first_expr = parse_expr(45)
+          if consume_keyword?("IN")
+            haystack = parse_expr
+            expect(TokenKind::RParen)
+            return SqlFunction.new("strpos", [haystack, first_expr])
+          end
+          @pos = saved
+        end
+
         wildcard = false
         distinct = false
         args = [] of SqlExpr
@@ -1083,6 +1152,20 @@ module Querious
           expect(TokenKind::RParen)
         end
 
+        if consume_keyword?("WITHIN")
+          expect_keyword("GROUP")
+          expect(TokenKind::LParen)
+          expect_keyword("ORDER")
+          expect_keyword("BY")
+          wg_order = parse_order_by_list
+          expect(TokenKind::RParen)
+          if !wg_order.empty? && args.size == 1 &&
+             (name.upcase == "PERCENTILE_DISC" || name.upcase == "PERCENTILE_CONT" || name.upcase == "PERCENTILE")
+            args = [wg_order[0].expr, args[0]] of SqlExpr
+          end
+          order_by = wg_order
+        end
+
         filter : SqlExpr? = nil
         if consume_keyword?("FILTER")
           expect(TokenKind::LParen)
@@ -1096,6 +1179,9 @@ module Querious
       end
 
       private def parse_window_spec : SqlWindowSpec
+        if !current.kind.l_paren? && (current.kind.ident? || current.kind.quoted_ident?)
+          return SqlWindowSpec.new(window_name: advance.text)
+        end
         expect(TokenKind::LParen)
         part_by = [] of SqlExpr
         if consume_keyword?("PARTITION")
