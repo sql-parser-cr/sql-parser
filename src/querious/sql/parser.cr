@@ -685,9 +685,16 @@ module Querious
 
       private def parse_case_expr : SqlCase
         expect_keyword("CASE")
+        operand : SqlExpr? = nil
+        unless current.keyword?("WHEN")
+          operand = parse_expr
+        end
         branches = [] of {SqlExpr, SqlExpr}
         while consume_keyword?("WHEN")
           cond = parse_expr
+          if op = operand
+            cond = SqlBinary.new(op, BinaryOp::Eq, cond)
+          end
           expect_keyword("THEN")
           val = parse_expr
           branches << {cond, val}

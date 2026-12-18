@@ -78,4 +78,13 @@ describe Querious::SQL::Parser do
     f2.start_bound.kind.should eq(Querious::SQL::WindowFrameBoundKind::UnboundedPreceding)
     f2.end_bound.kind.should eq(Querious::SQL::WindowFrameBoundKind::CurrentRow)
   end
+
+  it "parses simple CASE operand WHEN value THEN result ELSE default END expressions" do
+    q = Querious::SQL::Parser.parse("SELECT CASE tier WHEN 'gold' THEN 3 WHEN 'silver' THEN 2 ELSE 0 END AS r FROM customers").as(Querious::SQL::QueryStatement).query
+    c = q.select.projection[0].as(Querious::SQL::ExprItem).expr.as(Querious::SQL::SqlCase)
+    c.branches.size.should eq(2)
+    c.branches[0][0].should be_a(Querious::SQL::SqlBinary)
+    c.branches[0][0].as(Querious::SQL::SqlBinary).op.should eq(Querious::BinaryOp::Eq)
+    c.else_expr.should_not be_nil
+  end
 end
