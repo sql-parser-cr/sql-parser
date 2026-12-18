@@ -86,6 +86,13 @@ module Querious
       Minus
       Star
       Slash
+      Percent
+      Concat
+      Ampersand
+      Pipe
+      Caret
+      ShiftLeft
+      ShiftRight
       Eq
       Neq
       Lt
@@ -94,6 +101,8 @@ module Querious
       Gte
       LParen
       RParen
+      LBracket
+      RBracket
       Comma
       Dot
       Semicolon
@@ -165,6 +174,18 @@ module Querious
           @col += 1
         end
         ch
+      end
+
+      private def advance_byte : UInt8
+        b = @src.byte_at(@pos)
+        @pos += 1
+        if b == '\n'.ord
+          @line += 1
+          @col = 1
+        else
+          @col += 1
+        end
+        b
       end
 
       private def current_span : Span
@@ -241,8 +262,20 @@ module Querious
           end
         when '*' then Token.new(TokenKind::Star, "*", span)
         when '/' then Token.new(TokenKind::Slash, "/", span)
+        when '%' then Token.new(TokenKind::Percent, "%", span)
+        when '&' then Token.new(TokenKind::Ampersand, "&", span)
+        when '|'
+          if peek == '|'
+            advance
+            Token.new(TokenKind::Concat, "||", span)
+          else
+            Token.new(TokenKind::Pipe, "|", span)
+          end
+        when '^' then Token.new(TokenKind::Caret, "^", span)
         when '(' then Token.new(TokenKind::LParen, "(", span)
         when ')' then Token.new(TokenKind::RParen, ")", span)
+        when '[' then Token.new(TokenKind::LBracket, "[", span)
+        when ']' then Token.new(TokenKind::RBracket, "]", span)
         when ',' then Token.new(TokenKind::Comma, ",", span)
         when '.' then Token.new(TokenKind::Dot, ".", span)
         when ';' then Token.new(TokenKind::Semicolon, ";", span)
@@ -261,6 +294,9 @@ module Querious
           elsif peek == '>'
             advance
             Token.new(TokenKind::Neq, "<>", span)
+          elsif peek == '<'
+            advance
+            Token.new(TokenKind::ShiftLeft, "<<", span)
           else
             Token.new(TokenKind::Lt, "<", span)
           end
@@ -268,6 +304,9 @@ module Querious
           if peek == '='
             advance
             Token.new(TokenKind::Gte, ">=", span)
+          elsif peek == '>'
+            advance
+            Token.new(TokenKind::ShiftRight, ">>", span)
           else
             Token.new(TokenKind::Gt, ">", span)
           end
@@ -291,16 +330,16 @@ module Querious
         buf = String::Builder.new
         loop do
           raise ParseError.new("Unterminated string literal", span) if eof?
-          ch = advance
-          if ch == '\''
-            if peek == '\''
-              advance
-              buf << '\''
+          b = advance_byte
+          if b == '\''.ord
+            if !eof? && @src.byte_at(@pos) == '\''.ord
+              advance_byte
+              buf.write_byte('\''.ord.to_u8)
             else
               break
             end
           else
-            buf << ch
+            buf.write_byte(b)
           end
         end
         Token.new(TokenKind::StringLiteral, buf.to_s, span)
@@ -308,19 +347,20 @@ module Querious
 
       private def read_quoted_ident(span : Span, quote : Char) : Token
         advance
+        q_byte = quote.ord.to_u8
         buf = String::Builder.new
         loop do
           raise ParseError.new("Unterminated quoted identifier", span) if eof?
-          ch = advance
-          if ch == quote
-            if peek == quote
-              advance
-              buf << quote
+          b = advance_byte
+          if b == q_byte
+            if !eof? && @src.byte_at(@pos) == q_byte
+              advance_byte
+              buf.write_byte(q_byte)
             else
               break
             end
           else
-            buf << ch
+            buf.write_byte(b)
           end
         end
         Token.new(TokenKind::QuotedIdent, buf.to_s, span)

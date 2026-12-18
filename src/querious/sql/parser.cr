@@ -7,9 +7,9 @@ module Querious
     class Parser
       CLAUSE_KEYWORDS = Set{
         "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET",
-        "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "ON",
-        "UNION", "INTERSECT", "EXCEPT", "WHEN", "THEN", "ELSE", "END",
-        "AND", "OR", "ASC", "DESC", "NULLS", "EMIT",
+        "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "NATURAL",
+        "ON", "USING", "UNION", "INTERSECT", "EXCEPT", "WHEN", "THEN", "ELSE",
+        "END", "AND", "OR", "ASC", "DESC", "NULLS", "EMIT", "FILTER", "OVER",
       }
 
       @tokens : Array(Token)
@@ -55,6 +55,20 @@ module Querious
           analyze = true if !analyze && consume_keyword?("ANALYZE")
           inner = parse_statement
           ExplainStatement.new(inner, verbose: verbose, analyze: analyze)
+        elsif current.keyword?("CREATE")
+          parse_create_statement
+        elsif current.keyword?("DROP")
+          parse_drop_statement
+        elsif current.keyword?("INSERT")
+          parse_insert_statement
+        elsif current.keyword?("COPY")
+          parse_copy_statement
+        elsif current.keyword?("SHOW")
+          parse_show_statement
+        elsif current.keyword?("DESCRIBE") || current.keyword?("DESC")
+          parse_describe_statement
+        elsif current.keyword?("SET")
+          parse_set_statement
         else
           QueryStatement.new(parse_query)
         end
@@ -62,24 +76,31 @@ module Querious
 
       def parse_query : Query
         ctes = [] of Cte
+        recursive = false
         if consume_keyword?("WITH")
+          recursive = consume_keyword?("RECURSIVE")
           loop do
             name = expect_ident("CTE name")
+            col_aliases = parse_optional_column_alias_list
             expect_keyword("AS")
             expect(TokenKind::LParen)
             cte_query = parse_query
             expect(TokenKind::RParen)
-            ctes << Cte.new(name, cte_query)
+            ctes << Cte.new(name, cte_query, col_aliases)
             break unless consume?(TokenKind::Comma)
           end
         end
 
         left_query : Query? = nil
+        values_rows : Array(Array(SqlExpr))? = nil
         select_stmt = if consume?(TokenKind::LParen)
                         sub = parse_query
                         expect(TokenKind::RParen)
                         left_query = sub
                         sub.select
+                      elsif current.keyword?("VALUES")
+                        values_rows = parse_values_clause
+                        Select.new([] of SelectItem)
                       else
                         parse_select
                       end
@@ -96,6 +117,8 @@ module Querious
                       sub = parse_query
                       expect(TokenKind::RParen)
                       sub
+                    elsif current.keyword?("VALUES")
+                      Query.new(Select.new([] of SelectItem), values: parse_values_clause)
                     else
                       Query.new(parse_select)
                     end
@@ -105,27 +128,7 @@ module Querious
         order_by = [] of OrderByItem
         if consume_keyword?("ORDER")
           expect_keyword("BY")
-          loop do
-            expr = parse_expr
-            asc = true
-            if consume_keyword?("ASC")
-              asc = true
-            elsif consume_keyword?("DESC")
-              asc = false
-            end
-            nulls_first = !asc # SQL standard: DESC defaults to NULLS FIRST, ASC to NULLS LAST
-            if consume_keyword?("NULLS")
-              if consume_keyword?("FIRST")
-                nulls_first = true
-              elsif consume_keyword?("LAST")
-                nulls_first = false
-              else
-                raise ParseError.new("Expected FIRST or LAST after NULLS", current.span)
-              end
-            end
-            order_by << OrderByItem.new(expr, asc: asc, nulls_first: nulls_first)
-            break unless consume?(TokenKind::Comma)
-          end
+          order_by = parse_order_by_list
         end
 
         limit : Int64? = nil
@@ -168,7 +171,302 @@ module Querious
           emit_mode: emit_mode,
           set_ops: set_ops,
           left_query: left_query,
+          recursive: recursive,
+          values: values_rows,
         )
+      end
+
+      private def parse_order_by_list : Array(OrderByItem)
+        order_by = [] of OrderByItem
+        loop do
+          expr = parse_expr
+          asc = true
+          if consume_keyword?("ASC")
+            asc = true
+          elsif consume_keyword?("DESC")
+            asc = false
+          end
+          nulls_first = !asc # SQL standard: DESC defaults to NULLS FIRST, ASC to NULLS LAST
+          if consume_keyword?("NULLS")
+            if consume_keyword?("FIRST")
+              nulls_first = true
+            elsif consume_keyword?("LAST")
+              nulls_first = false
+            else
+              raise ParseError.new("Expected FIRST or LAST after NULLS", current.span)
+            end
+          end
+          order_by << OrderByItem.new(expr, asc: asc, nulls_first: nulls_first)
+          break unless consume?(TokenKind::Comma)
+        end
+        order_by
+      end
+
+      private def parse_values_clause : Array(Array(SqlExpr))
+        expect_keyword("VALUES")
+        rows = [] of Array(SqlExpr)
+        loop do
+          expect(TokenKind::LParen)
+          row = [] of SqlExpr
+          unless current.kind.r_paren?
+            loop do
+              row << parse_expr
+              break unless consume?(TokenKind::Comma)
+            end
+          end
+          expect(TokenKind::RParen)
+          rows << row
+          break unless consume?(TokenKind::Comma)
+        end
+        rows
+      end
+
+      private def parse_optional_column_alias_list : Array(String)
+        return [] of String unless consume?(TokenKind::LParen)
+        cols = [] of String
+        unless current.kind.r_paren?
+          loop do
+            cols << expect_ident("column alias")
+            break unless consume?(TokenKind::Comma)
+          end
+        end
+        expect(TokenKind::RParen)
+        cols
+      end
+
+      private def parse_table_reference : TableReference
+        parts = [expect_ident("table name")]
+        while consume?(TokenKind::Dot)
+          parts << expect_ident("table name part")
+        end
+        case parts.size
+        when 1 then TableReference.new(parts[0])
+        when 2 then TableReference.new(parts[1], schema: parts[0])
+        when 3 then TableReference.new(parts[2], schema: parts[1], catalog: parts[0])
+        else
+          raise ParseError.new("Invalid table reference #{parts.join('.')}", current.span)
+        end
+      end
+
+      private def parse_create_statement : Statement
+        expect_keyword("CREATE")
+        or_replace = false
+        if consume_keyword?("OR")
+          expect_keyword("REPLACE")
+          or_replace = true
+        end
+
+        if consume_keyword?("VIEW")
+          ref = parse_table_reference
+          col_aliases = parse_optional_column_alias_list
+          expect_keyword("AS")
+          query = parse_query
+          return CreateViewStatement.new(ref, query, or_replace: or_replace, columns: col_aliases)
+        end
+
+        external = consume_keyword?("EXTERNAL")
+        expect_keyword("TABLE")
+        if_not_exists = false
+        if consume_keyword?("IF")
+          expect_keyword("NOT")
+          expect_keyword("EXISTS")
+          if_not_exists = true
+        end
+
+        name_quoted = current.kind.quoted_ident?
+        ref = parse_table_reference
+        columns = [] of ColumnDef
+        if consume?(TokenKind::LParen)
+          unless current.kind.r_paren?
+            loop do
+              col_quoted = current.kind.quoted_ident?
+              col_name = expect_ident("column name")
+              dt = parse_data_type
+              nullable = true
+              if consume_keyword?("NOT")
+                expect_keyword("NULL")
+                nullable = false
+              elsif consume_keyword?("NULL")
+                nullable = true
+              end
+              columns << ColumnDef.new(col_name, dt, nullable, quoted: col_quoted)
+              break unless consume?(TokenKind::Comma)
+            end
+          end
+          expect(TokenKind::RParen)
+        end
+
+        stored_as : String? = nil
+        location : String? = nil
+        options = {} of String => String
+        as_query : Query? = nil
+
+        if consume_keyword?("AS")
+          as_query = parse_query
+        else
+          loop do
+            if consume_keyword?("STORED")
+              expect_keyword("AS")
+              stored_as = expect_ident("format").upcase
+            elsif consume_keyword?("LOCATION")
+              location = expect(TokenKind::StringLiteral).text
+            elsif consume_keyword?("OPTIONS")
+              options.merge!(parse_options_clause)
+            elsif consume_keyword?("WITH")
+              consume_keyword?("HEADER") # optional tolerance
+              if current.kind.l_paren?
+                options.merge!(parse_options_clause)
+              end
+            else
+              break
+            end
+          end
+        end
+
+        CreateTableStatement.new(
+          ref,
+          columns: columns,
+          if_not_exists: if_not_exists,
+          external: external,
+          stored_as: stored_as,
+          location: location,
+          as_query: as_query,
+          options: options,
+          name_quoted: name_quoted,
+        )
+      end
+
+      private def parse_drop_statement : Statement
+        expect_keyword("DROP")
+        is_view = if consume_keyword?("VIEW")
+                    true
+                  else
+                    expect_keyword("TABLE")
+                    false
+                  end
+        if_exists = false
+        if consume_keyword?("IF")
+          expect_keyword("EXISTS")
+          if_exists = true
+        end
+        name_quoted = current.kind.quoted_ident?
+        ref = parse_table_reference
+        is_view ? DropViewStatement.new(ref, if_exists: if_exists, name_quoted: name_quoted) : DropTableStatement.new(ref, if_exists: if_exists, name_quoted: name_quoted)
+      end
+
+      private def parse_insert_statement : Statement
+        expect_keyword("INSERT")
+        expect_keyword("INTO")
+        ref = parse_table_reference
+        cols = [] of String
+        if current.kind.l_paren? && !(peek(1).keyword?("SELECT") || peek(1).keyword?("WITH") || peek(1).keyword?("VALUES"))
+          cols = parse_optional_column_alias_list
+        end
+
+        if current.keyword?("VALUES")
+          rows = parse_values_clause
+          InsertStatement.new(ref, columns: cols, values: rows)
+        else
+          query = parse_query
+          InsertStatement.new(ref, columns: cols, query: query)
+        end
+      end
+
+      private def parse_copy_statement : Statement
+        expect_keyword("COPY")
+        source_query : Query? = nil
+        source_table : TableReference? = nil
+        if consume?(TokenKind::LParen)
+          source_query = parse_query
+          expect(TokenKind::RParen)
+        else
+          source_table = parse_table_reference
+        end
+        expect_keyword("TO")
+        location = expect(TokenKind::StringLiteral).text
+        options = {} of String => String
+        if consume_keyword?("STORED")
+          expect_keyword("AS")
+          options["format"] = expect_ident("format").downcase
+        end
+        if consume_keyword?("OPTIONS")
+          options.merge!(parse_options_clause)
+        elsif consume_keyword?("WITH")
+          options.merge!(parse_options_clause)
+        end
+        CopyStatement.new(location, source_query: source_query, source_table: source_table, options: options)
+      end
+
+      private def parse_options_clause : Hash(String, String)
+        opts = {} of String => String
+        expect(TokenKind::LParen)
+        unless current.kind.r_paren?
+          loop do
+            key = if current.kind.string_literal?
+                    advance.text
+                  else
+                    expect_ident("option key")
+                  end
+            consume?(TokenKind::Eq) # allow both `FORMAT CSV` and `FORMAT = 'csv'`
+            val = parse_option_value
+            opts[key.downcase] = val
+            break unless consume?(TokenKind::Comma)
+          end
+        end
+        expect(TokenKind::RParen)
+        opts
+      end
+
+      private def parse_option_value : String
+        tok = current
+        case tok.kind
+        when .string_literal?, .int_literal?, .float_literal?, .ident?, .quoted_ident?
+          advance.text
+        else
+          raise ParseError.new("Expected option value, got #{tok.text.inspect}", tok.span)
+        end
+      end
+
+      private def parse_show_statement : Statement
+        expect_keyword("SHOW")
+        if consume_keyword?("TABLES")
+          ShowStatement.new(ShowKind::Tables)
+        elsif consume_keyword?("COLUMNS")
+          expect_keyword("FROM")
+          ShowStatement.new(ShowKind::Columns, target: parse_table_reference)
+        elsif consume_keyword?("FUNCTIONS")
+          ShowStatement.new(ShowKind::Functions)
+        elsif consume_keyword?("ALL")
+          ShowStatement.new(ShowKind::All)
+        else
+          parts = [expect_ident("setting name")]
+          while consume?(TokenKind::Dot)
+            parts << expect_ident("setting name part")
+          end
+          ShowStatement.new(ShowKind::Setting, setting_name: parts.join('.'))
+        end
+      end
+
+      private def parse_describe_statement : Statement
+        advance # DESCRIBE or DESC
+        DescribeStatement.new(parse_table_reference)
+      end
+
+      private def parse_set_statement : Statement
+        expect_keyword("SET")
+        parts = [expect_ident("setting name")]
+        while consume?(TokenKind::Dot)
+          parts << expect_ident("setting name part")
+        end
+        unless consume?(TokenKind::Eq) || consume_keyword?("TO")
+          raise ParseError.new("Expected '=' or 'TO' in SET statement", current.span)
+        end
+        val = if consume?(TokenKind::Minus)
+                "-#{parse_option_value}"
+              else
+                parse_option_value
+              end
+        SetStatement.new(parts.join('.'), val)
       end
 
       private def parse_set_op_kind? : SetOpKind?
@@ -221,7 +519,7 @@ module Querious
         if consume_keyword?("GROUP")
           expect_keyword("BY")
           loop do
-            group_by << parse_expr
+            group_by << parse_group_by_item
             break unless consume?(TokenKind::Comma)
           end
         end
@@ -237,6 +535,85 @@ module Querious
           having: having,
           distinct: distinct,
         )
+      end
+
+      private def parse_group_by_item : SqlExpr
+        if current.keyword?("GROUPING") && peek(1).keyword?("SETS")
+          advance # GROUPING
+          advance # SETS
+          expect(TokenKind::LParen)
+          sets = [] of Array(SqlExpr)
+          unless current.kind.r_paren?
+            loop do
+              if consume?(TokenKind::LParen)
+                items = [] of SqlExpr
+                unless current.kind.r_paren?
+                  loop do
+                    items << parse_expr
+                    break unless consume?(TokenKind::Comma)
+                  end
+                end
+                expect(TokenKind::RParen)
+                sets << items
+              else
+                sets << [parse_expr]
+              end
+              break unless consume?(TokenKind::Comma)
+            end
+          end
+          expect(TokenKind::RParen)
+          return SqlGroupingSets.new(SqlGroupingSetsKind::GroupingSets, sets)
+        elsif current.keyword?("ROLLUP") && peek(1).kind.l_paren?
+          advance # ROLLUP
+          expect(TokenKind::LParen)
+          sets = [] of Array(SqlExpr)
+          unless current.kind.r_paren?
+            loop do
+              if consume?(TokenKind::LParen)
+                items = [] of SqlExpr
+                unless current.kind.r_paren?
+                  loop do
+                    items << parse_expr
+                    break unless consume?(TokenKind::Comma)
+                  end
+                end
+                expect(TokenKind::RParen)
+                sets << items
+              else
+                sets << [parse_expr]
+              end
+              break unless consume?(TokenKind::Comma)
+            end
+          end
+          expect(TokenKind::RParen)
+          return SqlGroupingSets.new(SqlGroupingSetsKind::Rollup, sets)
+        elsif current.keyword?("CUBE") && peek(1).kind.l_paren?
+          advance # CUBE
+          expect(TokenKind::LParen)
+          sets = [] of Array(SqlExpr)
+          unless current.kind.r_paren?
+            loop do
+              if consume?(TokenKind::LParen)
+                items = [] of SqlExpr
+                unless current.kind.r_paren?
+                  loop do
+                    items << parse_expr
+                    break unless consume?(TokenKind::Comma)
+                  end
+                end
+                expect(TokenKind::RParen)
+                sets << items
+              else
+                sets << [parse_expr]
+              end
+              break unless consume?(TokenKind::Comma)
+            end
+          end
+          expect(TokenKind::RParen)
+          return SqlGroupingSets.new(SqlGroupingSetsKind::Cube, sets)
+        end
+
+        parse_expr
       end
 
       private def parse_select_item : SelectItem
@@ -259,10 +636,18 @@ module Querious
 
       private def parse_table_factor : TableFactor
         if consume?(TokenKind::LParen)
+          if current.keyword?("VALUES")
+            rows = parse_values_clause
+            expect(TokenKind::RParen)
+            al = parse_optional_alias
+            col_aliases = al ? parse_optional_column_alias_list : [] of String
+            return ValuesTable.new(rows, al, col_aliases)
+          end
           sub = parse_query
           expect(TokenKind::RParen)
           al = parse_optional_alias || raise ParseError.new("Subquery in FROM requires an alias", current.span)
-          return SubqueryTable.new(sub, al)
+          col_aliases = parse_optional_column_alias_list
+          return SubqueryTable.new(sub, al, col_aliases)
         end
 
         # Streaming window TVF: `TUMBLE(...)` or `HOP(...)`
@@ -280,19 +665,27 @@ module Querious
           return UnnestTable.new(inner_expr, parse_optional_alias)
         end
 
-        parts = [expect_ident("table name")]
-        while consume?(TokenKind::Dot)
-          parts << expect_ident("table name part")
+        # General Table-Valued Function (UDTF): `fn_name(arg1, arg2, ...) [AS alias [(cols...)]]`
+        if (current.kind.ident? || current.kind.quoted_ident?) && peek(1).kind.l_paren?
+          fn_name = advance.text
+          expect(TokenKind::LParen)
+          args = [] of SqlExpr
+          unless current.kind.r_paren?
+            loop do
+              args << parse_expr
+              break unless consume?(TokenKind::Comma)
+            end
+          end
+          expect(TokenKind::RParen)
+          al = parse_optional_alias
+          col_aliases = al ? parse_optional_column_alias_list : [] of String
+          return TableFunctionFactor.new(fn_name, args, al, col_aliases)
         end
 
-        ref = case parts.size
-              when 1 then TableReference.new(parts[0])
-              when 2 then TableReference.new(parts[1], schema: parts[0])
-              when 3 then TableReference.new(parts[2], schema: parts[1], catalog: parts[0])
-              else
-                raise ParseError.new("Invalid table reference #{parts.join('.')}", current.span)
-              end
-        NamedTable.new(ref, parse_optional_alias)
+        ref = parse_table_reference
+        al = parse_optional_alias
+        col_aliases = al ? parse_optional_column_alias_list : [] of String
+        NamedTable.new(ref, al, col_aliases)
       end
 
       private def parse_window_tvf : WindowTvf
@@ -317,14 +710,14 @@ module Querious
         expect(TokenKind::Comma)
 
         if kind.tumble?
-          size_ns = parse_interval_literal.nanoseconds
+          size_ns = parse_interval_literal.total_nanoseconds
           expect(TokenKind::RParen)
           WindowTvf.new(kind, inner_table, time_col, size_ns, nil, parse_optional_alias)
         else
           # SQL standard HOP(TABLE t, DESCRIPTOR(ts), slide, size)
-          first_ns = parse_interval_literal.nanoseconds
+          first_ns = parse_interval_literal.total_nanoseconds
           expect(TokenKind::Comma)
-          second_ns = parse_interval_literal.nanoseconds
+          second_ns = parse_interval_literal.total_nanoseconds
           expect(TokenKind::RParen)
           # Standard SQL TVF order is (slide, size), where slide <= size
           slide_ns, size_ns = first_ns <= second_ns ? {first_ns, second_ns} : {second_ns, first_ns}
@@ -338,6 +731,8 @@ module Querious
           relation = parse_table_factor
           return JoinClause.new(JoinType::Inner, relation, nil, cross: true)
         end
+
+        natural = consume_keyword?("NATURAL")
 
         join_type = if consume_keyword?("JOIN")
                       JoinType::Inner
@@ -365,10 +760,28 @@ module Querious
                       expect_keyword("JOIN")
                       JoinType::Full
                     else
+                      if natural
+                        raise ParseError.new("Expected JOIN after NATURAL", current.span)
+                      end
                       return nil
                     end
 
         relation = parse_table_factor
+        if natural
+          return JoinClause.new(join_type, relation, nil, cross: false, natural: true)
+        end
+
+        if consume_keyword?("USING")
+          expect(TokenKind::LParen)
+          using_cols = [] of String
+          loop do
+            using_cols << expect_ident("USING column")
+            break unless consume?(TokenKind::Comma)
+          end
+          expect(TokenKind::RParen)
+          return JoinClause.new(join_type, relation, nil, cross: false, using_columns: using_cols)
+        end
+
         expect_keyword("ON")
         condition = parse_expr
         JoinClause.new(join_type, relation, condition, cross: false)
@@ -395,6 +808,15 @@ module Querious
         left = parse_prefix
 
         loop do
+          # Postfix subscript `expr[index]` (1-based SQL array / map access)
+          if current.kind.l_bracket? && 85 >= min_prec
+            advance
+            idx_expr = parse_expr
+            expect(TokenKind::RBracket)
+            left = SqlSubscript.new(left, idx_expr)
+            next
+          end
+
           # Postfix `::TYPE` cast (Postgres / Streaming dialect)
           if current.kind.double_colon? && 80 >= min_prec
             advance
@@ -412,12 +834,24 @@ module Querious
             next
           end
 
-          # Postfix `IS [NOT] NULL`
+          # Postfix `IS [NOT] NULL | TRUE | FALSE | DISTINCT FROM <rhs>`
           if current.keyword?("IS") && 40 >= min_prec
             advance
             negated = consume_keyword?("NOT")
-            expect_keyword("NULL")
-            left = SqlIsNull.new(left, negated)
+            if consume_keyword?("NULL")
+              left = SqlIsNull.new(left, negated)
+            elsif consume_keyword?("TRUE")
+              left = SqlIsBool.new(left, true, negated)
+            elsif consume_keyword?("FALSE")
+              left = SqlIsBool.new(left, false, negated)
+            elsif consume_keyword?("DISTINCT")
+              expect_keyword("FROM")
+              rhs = parse_expr(41)
+              op = negated ? SqlExtendedOp::IsNotDistinctFrom : SqlExtendedOp::IsDistinctFrom
+              left = SqlExtendedBinary.new(left, op, rhs)
+            else
+              raise ParseError.new("Expected NULL, TRUE, FALSE, or DISTINCT FROM after IS", current.span)
+            end
             next
           end
 
@@ -453,7 +887,7 @@ module Querious
             negated = consume_keyword?("NOT")
             expect_keyword("IN")
             expect(TokenKind::LParen)
-            if current.keyword?("SELECT") || current.keyword?("WITH")
+            if current.keyword?("SELECT") || current.keyword?("WITH") || current.keyword?("VALUES")
               sub = parse_query
               expect(TokenKind::RParen)
               left = SqlInSubquery.new(left, sub, negated: negated)
@@ -468,6 +902,15 @@ module Querious
               expect(TokenKind::RParen)
               left = SqlInList.new(left, items, negated: negated)
             end
+            next
+          end
+
+          if ext_info = extended_infix_op(current)
+            ext_op, prec = ext_info
+            break if prec < min_prec
+            advance
+            right = parse_expr(prec + 1)
+            left = SqlExtendedBinary.new(left, ext_op, right)
             next
           end
 
@@ -488,7 +931,7 @@ module Querious
         tok = current
 
         if consume?(TokenKind::LParen)
-          if current.keyword?("SELECT") || current.keyword?("WITH")
+          if current.keyword?("SELECT") || current.keyword?("WITH") || current.keyword?("VALUES")
             sub = parse_query
             expect(TokenKind::RParen)
             return SqlSubquery.new(sub)
@@ -517,6 +960,10 @@ module Querious
           return SqlUnary.new(SqlUnaryOp::Not, parse_expr(30))
         end
 
+        if consume?(TokenKind::Plus)
+          return parse_expr(70)
+        end
+
         if consume?(TokenKind::Minus)
           operand = parse_expr(70)
           # Fold unary minus on numeric literals directly
@@ -524,6 +971,8 @@ module Querious
             v = operand.value.value
             return SqlLiteral.new(ScalarValue.from(-v)) if v.is_a?(Int64)
             return SqlLiteral.new(ScalarValue.from(-v)) if v.is_a?(Float64)
+          elsif operand.is_a?(SqlInterval)
+            return SqlInterval.new(-operand.months, -operand.days, -operand.nanoseconds)
           end
           return SqlUnary.new(SqlUnaryOp::Neg, operand)
         end
@@ -539,10 +988,30 @@ module Querious
           return SqlLiteral.new(ScalarValue.null)
         elsif tok.keyword?("INTERVAL")
           return parse_interval_literal
-        elsif tok.keyword?("CAST")
+        elsif tok.keyword?("CAST") && peek(1).kind.l_paren?
           return parse_cast_expr
         elsif tok.keyword?("CASE")
           return parse_case_expr
+        elsif tok.keyword?("ARRAY") && peek(1).kind.l_bracket?
+          advance # ARRAY
+          expect(TokenKind::LBracket)
+          elems = [] of SqlExpr
+          unless current.kind.r_bracket?
+            loop do
+              elems << parse_expr
+              break unless consume?(TokenKind::Comma)
+            end
+          end
+          expect(TokenKind::RBracket)
+          return SqlArrayLiteral.new(elems)
+        elsif tok.keyword?("DATE") && peek(1).kind.string_literal?
+          advance
+          str_tok = expect(TokenKind::StringLiteral)
+          return SqlCast.new(SqlLiteral.new(ScalarValue.from(str_tok.text)), Columnar::DataType.date32)
+        elsif tok.keyword?("TIMESTAMP") && peek(1).kind.string_literal?
+          advance
+          str_tok = expect(TokenKind::StringLiteral)
+          return SqlCast.new(SqlLiteral.new(ScalarValue.from(str_tok.text)), Columnar::DataType.timestamp)
         end
 
         case tok.kind
@@ -556,24 +1025,44 @@ module Querious
           advance
           SqlLiteral.new(ScalarValue.from(tok.text))
         when .ident?, .quoted_ident?
-          name = advance.text
+          first_tok = advance
           if consume?(TokenKind::LParen)
-            return parse_function_call(name)
+            return parse_function_call(first_tok.text)
           end
-          parts = [name]
+          parts = [first_tok.text]
+          quoted = [first_tok.kind.quoted_ident?]
           while consume?(TokenKind::Dot)
-            parts << expect_ident("column name")
+            nxt = current
+            unless nxt.kind.ident? || nxt.kind.quoted_ident?
+              raise ParseError.new("Expected column name, got #{nxt.text.inspect}", nxt.span)
+            end
+            advance
+            parts << nxt.text
+            quoted << nxt.kind.quoted_ident?
           end
-          SqlIdent.new(parts)
+          SqlIdent.new(parts, quoted)
         else
           raise ParseError.new("Unexpected token #{tok.text.inspect} in expression", tok.span)
         end
       end
 
       private def parse_function_call(name : String) : SqlFunction
+        # Standard SQL `EXTRACT(field FROM expr)` and `EXTRACT('field' FROM expr)`
+        if name.upcase == "EXTRACT" &&
+           (current.kind.ident? || current.kind.string_literal?) &&
+           peek(1).keyword?("FROM")
+          part_tok = advance
+          advance # FROM
+          source_expr = parse_expr
+          expect(TokenKind::RParen)
+          part_lit = SqlLiteral.new(ScalarValue.from(part_tok.text)).as(SqlExpr)
+          return SqlFunction.new(name, [part_lit, source_expr])
+        end
+
         wildcard = false
         distinct = false
         args = [] of SqlExpr
+        order_by = [] of OrderByItem
         if consume?(TokenKind::Star)
           expect(TokenKind::RParen)
           wildcard = true
@@ -582,14 +1071,28 @@ module Querious
             distinct = consume_keyword?("DISTINCT")
             loop do
               args << parse_expr
+              if current.keyword?("ORDER") && peek(1).keyword?("BY")
+                advance # ORDER
+                advance # BY
+                order_by = parse_order_by_list
+                break
+              end
               break unless consume?(TokenKind::Comma)
             end
           end
           expect(TokenKind::RParen)
         end
 
+        filter : SqlExpr? = nil
+        if consume_keyword?("FILTER")
+          expect(TokenKind::LParen)
+          expect_keyword("WHERE")
+          filter = parse_expr
+          expect(TokenKind::RParen)
+        end
+
         over = consume_keyword?("OVER") ? parse_window_spec : nil
-        SqlFunction.new(name, args, wildcard: wildcard, over: over, distinct: distinct)
+        SqlFunction.new(name, args, wildcard: wildcard, over: over, distinct: distinct, filter: filter, order_by: order_by)
       end
 
       private def parse_window_spec : SqlWindowSpec
@@ -708,55 +1211,189 @@ module Querious
       private def parse_interval_literal : SqlInterval
         span = current.span
         expect_keyword("INTERVAL")
-        raw_tok = expect(TokenKind::StringLiteral)
-        parts = raw_tok.text.strip.split(/\s+/)
 
-        amount, unit_str = if parts.size == 2
-                             {parts[0].to_i64, parts[1]}
-                           elsif parts.size == 1
-                             unit_tok = expect_ident("interval unit")
-                             {parts[0].to_i64, unit_tok}
-                           else
-                             raise ParseError.new("Invalid INTERVAL literal #{raw_tok.text.inspect}", span)
-                           end
+        months = 0_i32
+        days = 0_i32
+        nanos = 0_i64
 
-        mult = case unit_str.upcase
-               when "NS", "NANOSECOND", "NANOSECONDS"   then 1_i64
-               when "US", "MICROSECOND", "MICROSECONDS" then 1_000_i64
-               when "MS", "MILLISECOND", "MILLISECONDS" then 1_000_000_i64
-               when "S", "SEC", "SECOND", "SECONDS"     then 1_000_000_000_i64
-               when "M", "MIN", "MINUTE", "MINUTES"     then 60_i64 * 1_000_000_000_i64
-               when "H", "HR", "HOUR", "HOURS"          then 3_600_i64 * 1_000_000_000_i64
-               when "D", "DAY", "DAYS"                  then 86_400_i64 * 1_000_000_000_i64
-               else
-                 raise ParseError.new("Unsupported INTERVAL unit #{unit_str.inspect}", span)
-               end
+        if current.kind.string_literal?
+          raw_text = advance.text.strip
+          parts = raw_text.split(/\s+/)
+          if parts.size == 1
+            amount = parts[0].to_i64
+            unit_str = expect_ident("interval unit")
+            m, d, ns = interval_component(amount, unit_str, span)
+            months += m
+            days += d
+            nanos += ns
+          elsif parts.size >= 2 && parts.size.even?
+            i = 0
+            while i < parts.size
+              amount = parts[i].to_i64
+              unit_str = parts[i + 1]
+              m, d, ns = interval_component(amount, unit_str, span)
+              months += m
+              days += d
+              nanos += ns
+              i += 2
+            end
+          else
+            raise ParseError.new("Invalid INTERVAL literal #{raw_text.inspect}", span)
+          end
+        else
+          neg = consume?(TokenKind::Minus)
+          num_tok = expect(TokenKind::IntLiteral)
+          amount = num_tok.text.to_i64
+          amount = -amount if neg
+          unit_str = expect_ident("interval unit")
+          m, d, ns = interval_component(amount, unit_str, span)
+          months += m
+          days += d
+          nanos += ns
+        end
 
-        SqlInterval.new(amount * mult)
+        SqlInterval.new(months, days, nanos)
       rescue ex : ArgumentError
         raise ParseError.new("Invalid INTERVAL number: #{ex.message}", span || current.span)
+      end
+
+      private def interval_component(amount : Int64, unit_str : String, span : Span) : {Int32, Int32, Int64}
+        case unit_str.upcase
+        when "Y", "YR", "YRS", "YEAR", "YEARS"
+          {(amount * 12_i64).to_i32, 0_i32, 0_i64}
+        when "MON", "MONS", "MONTH", "MONTHS"
+          {amount.to_i32, 0_i32, 0_i64}
+        when "W", "WK", "WKS", "WEEK", "WEEKS"
+          {0_i32, (amount * 7_i64).to_i32, 0_i64}
+        when "D", "DAY", "DAYS"
+          {0_i32, amount.to_i32, 0_i64}
+        when "H", "HR", "HRS", "HOUR", "HOURS"
+          {0_i32, 0_i32, amount * 3_600_000_000_000_i64}
+        when "M", "MIN", "MINS", "MINUTE", "MINUTES"
+          {0_i32, 0_i32, amount * 60_000_000_000_i64}
+        when "S", "SEC", "SECS", "SECOND", "SECONDS"
+          {0_i32, 0_i32, amount * 1_000_000_000_i64}
+        when "MS", "MSEC", "MILLISECOND", "MILLISECONDS"
+          {0_i32, 0_i32, amount * 1_000_000_i64}
+        when "US", "USEC", "MICROSECOND", "MICROSECONDS"
+          {0_i32, 0_i32, amount * 1_000_i64}
+        when "NS", "NSEC", "NANOSECOND", "NANOSECONDS"
+          {0_i32, 0_i32, amount}
+        else
+          raise ParseError.new("Unsupported INTERVAL unit #{unit_str.inspect}", span)
+        end
       end
 
       private def parse_data_type : Columnar::DataType
         span = current.span
         name = expect_ident("data type").upcase
-        case name
-        when "BOOL", "BOOLEAN"                 then Columnar::DataType.boolean
-        when "TINYINT", "INT8"                 then Columnar::DataType.int8
-        when "SMALLINT", "INT16", "INT2"       then Columnar::DataType.int16
-        when "INT", "INTEGER", "INT32", "INT4" then Columnar::DataType.int32
-        when "BIGINT", "INT64"                 then Columnar::DataType.int64
-        when "UINT8"                           then Columnar::DataType.uint8
-        when "UINT16"                          then Columnar::DataType.uint16
-        when "UINT32"                          then Columnar::DataType.uint32
-        when "UINT64"                          then Columnar::DataType.uint64
-        when "FLOAT", "REAL", "FLOAT32", "FLOAT4"
-          Columnar::DataType.float32
-        when "DOUBLE", "FLOAT64", "FLOAT8"       then Columnar::DataType.float64
-        when "VARCHAR", "TEXT", "STRING", "UTF8" then Columnar::DataType.utf8_view
-        when "TIMESTAMP"                         then Columnar::DataType.timestamp
-        else
-          raise ParseError.new("Unknown SQL data type #{name.inspect}", span)
+        dt = case name
+             when "BOOL", "BOOLEAN"                 then Columnar::DataType.boolean
+             when "TINYINT", "INT8"                 then Columnar::DataType.int8
+             when "SMALLINT", "INT16", "INT2"       then Columnar::DataType.int16
+             when "INT", "INTEGER", "INT32", "INT4" then Columnar::DataType.int32
+             when "BIGINT", "INT64"                 then Columnar::DataType.int64
+             when "UINT8"                           then Columnar::DataType.uint8
+             when "UINT16"                          then Columnar::DataType.uint16
+             when "UINT32"                          then Columnar::DataType.uint32
+             when "UINT64"                          then Columnar::DataType.uint64
+             when "FLOAT", "REAL", "FLOAT32", "FLOAT4"
+               Columnar::DataType.float32
+             when "DOUBLE", "FLOAT64", "FLOAT8"
+               consume_keyword?("PRECISION")
+               Columnar::DataType.float64
+             when "VARCHAR", "CHAR", "CHARACTER", "TEXT", "STRING", "UTF8"
+               consume_keyword?("VARYING") if name == "CHARACTER"
+               if consume?(TokenKind::LParen)
+                 expect(TokenKind::IntLiteral)
+                 expect(TokenKind::RParen)
+               end
+               Columnar::DataType.utf8_view
+             when "BINARY", "BYTEA", "VARBINARY", "BYTES", "BLOB"
+               if consume?(TokenKind::LParen)
+                 expect(TokenKind::IntLiteral)
+                 expect(TokenKind::RParen)
+               end
+               Columnar::DataType.binary_view
+             when "DATE", "DATE32"
+               Columnar::DataType.date32
+             when "TIMESTAMP", "TIMESTAMPTZ"
+               unit = Columnar::TimeUnit::Nanosecond
+               tz : String? = (name == "TIMESTAMPTZ" ? "UTC" : nil)
+               if consume?(TokenKind::LParen)
+                 p_val = expect(TokenKind::IntLiteral).text.to_i32
+                 unit = case p_val
+                        when 0     then Columnar::TimeUnit::Second
+                        when 1..3  then Columnar::TimeUnit::Millisecond
+                        when 4..6  then Columnar::TimeUnit::Microsecond
+                        else            Columnar::TimeUnit::Nanosecond
+                        end
+                 expect(TokenKind::RParen)
+               end
+               if consume_keyword?("WITH")
+                 expect_keyword("TIME")
+                 expect_keyword("ZONE")
+                 tz = "UTC"
+               elsif consume_keyword?("WITHOUT")
+                 expect_keyword("TIME")
+                 expect_keyword("ZONE")
+                 tz = nil
+               end
+               Columnar::DataType.timestamp(unit, tz)
+             when "TIMESTAMP_S"  then Columnar::DataType.timestamp(Columnar::TimeUnit::Second)
+             when "TIMESTAMP_MS" then Columnar::DataType.timestamp(Columnar::TimeUnit::Millisecond)
+             when "TIMESTAMP_US" then Columnar::DataType.timestamp(Columnar::TimeUnit::Microsecond)
+             when "TIMESTAMP_NS" then Columnar::DataType.timestamp(Columnar::TimeUnit::Nanosecond)
+             when "INTERVAL"
+               Columnar::DataType.interval(Columnar::IntervalUnit::MonthDayNano)
+             when "DECIMAL", "NUMERIC", "DECIMAL128"
+               precision = 38
+               scale = 0
+               if consume?(TokenKind::LParen)
+                 precision = expect(TokenKind::IntLiteral).text.to_i32
+                 if consume?(TokenKind::Comma)
+                   neg_scale = consume?(TokenKind::Minus)
+                   scale = expect(TokenKind::IntLiteral).text.to_i32
+                   scale = -scale if neg_scale
+                 end
+                 expect(TokenKind::RParen)
+               end
+               Columnar::DataType.decimal128(precision, scale)
+             when "LIST", "ARRAY"
+               if consume?(TokenKind::Lt)
+                 elem = parse_data_type
+                 expect(TokenKind::Gt)
+                 Columnar::DataType.list(elem)
+               elsif consume?(TokenKind::LParen)
+                 elem = parse_data_type
+                 expect(TokenKind::RParen)
+                 Columnar::DataType.list(elem)
+               else
+                 raise ParseError.new("Expected element type for #{name}", span)
+               end
+             else
+               raise ParseError.new("Unknown SQL data type #{name.inspect}", span)
+             end
+
+        # Support postfix `[]` array type syntax (e.g. `INT[]`, `VARCHAR[]`)
+        while current.kind.l_bracket? && peek(1).kind.r_bracket?
+          advance
+          advance
+          dt = Columnar::DataType.list(dt)
+        end
+        dt
+      end
+
+      private def extended_infix_op(tok : Token) : {SqlExtendedOp, Int32}?
+        case tok.kind
+        when .percent?     then {SqlExtendedOp::Mod, 60}
+        when .concat?      then {SqlExtendedOp::Concat, 50}
+        when .shift_left?  then {SqlExtendedOp::ShiftLeft, 48}
+        when .shift_right? then {SqlExtendedOp::ShiftRight, 48}
+        when .ampersand?   then {SqlExtendedOp::BitAnd, 47}
+        when .caret?       then {SqlExtendedOp::BitXor, 46}
+        when .pipe?        then {SqlExtendedOp::BitOr, 45}
+        else                    nil
         end
       end
 
