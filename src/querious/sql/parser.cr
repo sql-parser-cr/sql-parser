@@ -1409,10 +1409,10 @@ module Querious
                if consume?(TokenKind::LParen)
                  p_val = expect(TokenKind::IntLiteral).text.to_i32
                  unit = case p_val
-                        when 0     then Columnar::TimeUnit::Second
-                        when 1..3  then Columnar::TimeUnit::Millisecond
-                        when 4..6  then Columnar::TimeUnit::Microsecond
-                        else            Columnar::TimeUnit::Nanosecond
+                        when 0    then Columnar::TimeUnit::Second
+                        when 1..3 then Columnar::TimeUnit::Millisecond
+                        when 4..6 then Columnar::TimeUnit::Microsecond
+                        else           Columnar::TimeUnit::Nanosecond
                         end
                  expect(TokenKind::RParen)
                end

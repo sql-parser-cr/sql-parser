@@ -64,16 +64,16 @@ module Querious
 
       def symbol : String
         case self
-        when .mod?                 then "%"
-        when .concat?              then "||"
-        when .bit_and?             then "&"
-        when .bit_or?              then "|"
-        when .bit_xor?             then "^"
-        when .shift_left?          then "<<"
-        when .shift_right?         then ">>"
-        when .is_distinct_from?    then "IS DISTINCT FROM"
+        when .mod?                  then "%"
+        when .concat?               then "||"
+        when .bit_and?              then "&"
+        when .bit_or?               then "|"
+        when .bit_xor?              then "^"
+        when .shift_left?           then "<<"
+        when .shift_right?          then ">>"
+        when .is_distinct_from?     then "IS DISTINCT FROM"
         when .is_not_distinct_from? then "IS NOT DISTINCT FROM"
-        else                            to_s
+        else                             to_s
         end
       end
     end
