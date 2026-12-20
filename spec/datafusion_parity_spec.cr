@@ -46,6 +46,16 @@ describe "DataFusion SQL Parser Parity" do
     ins2 = Querious::SQL::Parser.parse("INSERT INTO t SELECT a, b FROM s").as(Querious::SQL::InsertStatement)
     ins2.query.should_not be_nil
 
+    del1 = Querious::SQL::Parser.parse("DELETE FROM t WHERE id = 42").as(Querious::SQL::DeleteStatement)
+    del1.table.table.should eq("t")
+    del1.selection.should_not be_nil
+
+    del2 = Querious::SQL::Parser.parse("DELETE FROM analytics.events AS e").as(Querious::SQL::DeleteStatement)
+    del2.table.schema.should eq("analytics")
+    del2.table.table.should eq("events")
+    del2.alias_name.should eq("e")
+    del2.selection.should be_nil
+
     cp = Querious::SQL::Parser.parse("COPY (SELECT * FROM t) TO 'mem:///out.csv' OPTIONS (format 'csv', header 'true')").as(Querious::SQL::CopyStatement)
     cp.location.should eq("mem:///out.csv")
     cp.options["format"].should eq("csv")

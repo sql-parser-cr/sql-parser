@@ -13,6 +13,12 @@ module Querious
         "WINDOW", "WITHIN",
       }
 
+      RESERVED_EXPR_KEYWORDS = Set{
+        "SELECT", "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET",
+        "JOIN", "INNER", "OUTER", "CROSS", "ON", "UNION", "INTERSECT", "EXCEPT",
+        "WHEN", "THEN", "ELSE", "END", "AND", "OR", "INTO", "VALUES",
+      }
+
       @tokens : Array(Token)
       @pos = 0
       @dialect : SqlDialect
@@ -62,6 +68,8 @@ module Querious
           parse_drop_statement
         elsif current.keyword?("INSERT")
           parse_insert_statement
+        elsif current.keyword?("DELETE")
+          parse_delete_statement
         elsif current.keyword?("COPY")
           parse_copy_statement
         elsif current.keyword?("SHOW")
@@ -371,6 +379,20 @@ module Querious
           query = parse_query
           InsertStatement.new(ref, columns: cols, query: query)
         end
+      end
+
+      private def parse_delete_statement : Statement
+        expect_keyword("DELETE")
+        expect_keyword("FROM")
+        ref = parse_table_reference
+        alias_name : String? = nil
+        if consume_keyword?("AS")
+          alias_name = expect_ident("table alias")
+        elsif current.kind.ident? && !CLAUSE_KEYWORDS.includes?(current.text.upcase)
+          alias_name = advance.text
+        end
+        selection = consume_keyword?("WHERE") ? parse_expr : nil
+        DeleteStatement.new(ref, alias_name: alias_name, selection: selection)
       end
 
       private def parse_copy_statement : Statement
@@ -1082,6 +1104,12 @@ module Querious
           advance
           SqlLiteral.new(ScalarValue.from(tok.text))
         when .ident?, .quoted_ident?
+          if tok.kind.ident? && !peek(1).kind.l_paren? && RESERVED_EXPR_KEYWORDS.includes?(tok.text.upcase)
+            raise ParseError.new("Unexpected keyword #{tok.text.inspect} in expression", tok.span)
+          end
+          if tok.kind.ident? && peek(1).kind.l_paren? && (tok.text.upcase == "ON" || tok.text.upcase == "FROM" || tok.text.upcase == "WHERE" || tok.text.upcase == "SELECT")
+            raise ParseError.new("Unexpected keyword #{tok.text.inspect} in expression", tok.span)
+          end
           first_tok = advance
           if consume?(TokenKind::LParen)
             return parse_function_call(first_tok.text)

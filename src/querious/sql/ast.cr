@@ -634,6 +634,19 @@ module Querious
       end
     end
 
+    class DeleteStatement < Statement
+      getter table : TableReference
+      getter alias_name : String?
+      getter selection : SqlExpr?
+
+      def initialize(
+        @table : TableReference,
+        @alias_name : String? = nil,
+        @selection : SqlExpr? = nil,
+      )
+      end
+    end
+
     class CopyStatement < Statement
       getter source_query : Query?
       getter source_table : TableReference?
