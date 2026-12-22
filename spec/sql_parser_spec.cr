@@ -122,5 +122,10 @@ describe SqlParser::Parser do
     SqlParser::BinaryOp::Eq.comparison?.should be_true
     SqlParser::BinaryOp::And.logical?.should be_true
     SqlParser::BinaryOp::Gte.to_s.should eq(">=")
+
+    SqlParser::DataType.uint8.to_s.should eq("UINT8")
+    SqlParser::DataType.uint64.to_s.should eq("UINT64")
+    SqlParser::DataType.decimal(10, 2).to_s.should eq("DECIMAL(10, 2)")
+    SqlParser::DataType.list(SqlParser::DataType.int32).to_s.should eq("LIST<INT>")
   end
 end
