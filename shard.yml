@@ -1,17 +1,12 @@
-name: querious-sqlparser
+name: sql-parser
 version: 0.1.0
 
 authors:
   - Stephen Belanger
 
 description: |
-  Standalone pure-Crystal Pratt + recursive-descent SQL lexer, AST, and parser
+  Standalone zero-dependency pure-Crystal Pratt + recursive-descent SQL lexer, AST, and parser
   supporting pluggable dialects (ANSI, Postgres, Streaming/EMIT CHANGES, window TVFs, JSON operators).
 
 crystal: '>= 1.22.0'
 license: MIT
-
-dependencies:
-  querious-columnar:
-    github: querious-cr/columnar
-    branch: main

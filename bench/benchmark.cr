@@ -1,5 +1,5 @@
 require "json"
-require "../src/querious-sqlparser"
+require "../src/sql-parser"
 
 module BenchHarness
   record Result,
@@ -91,7 +91,7 @@ end
 
 json_mode = ARGV.includes?("--json")
 results = [] of BenchHarness::Result
-dialect = Querious::SQL::PostgresDialect.new
+dialect = SqlParser::PostgresDialect.new
 
 # 1. Realistic complex observability SQL (CTE + JOIN + GROUP BY + PERCENTILE + CASE + WINDOW + ORDER BY + LIMIT)
 observability_sql = <<-SQL
@@ -185,13 +185,13 @@ SQL
 
 # Batch reps per iteration to measure cleanly above OS timer granularity (~5-15ms per sample)
 results << BenchHarness.run("parse_observability_sql", 1_i64, "queries/s", warmup: 2, iterations: 15, reps: 250) do
-  stmt = Querious::SQL::Parser.parse(observability_sql, dialect)
-  stmt.as(Querious::SQL::QueryStatement).query.ctes.size.to_i64
+  stmt = SqlParser::Parser.parse(observability_sql, dialect)
+  stmt.as(SqlParser::QueryStatement).query.ctes.size.to_i64
 end
 
 results << BenchHarness.run("parse_wide_select_where", 1_i64, "queries/s", warmup: 2, iterations: 15, reps: 250) do
-  stmt = Querious::SQL::Parser.parse(wide_select_sql, dialect)
-  stmt.as(Querious::SQL::QueryStatement).query.select.projection.size.to_i64
+  stmt = SqlParser::Parser.parse(wide_select_sql, dialect)
+  stmt.as(SqlParser::QueryStatement).query.select.projection.size.to_i64
 end
 
-BenchHarness.emit("querious-sqlparser", results, json_mode)
+BenchHarness.emit("sql-parser", results, json_mode)

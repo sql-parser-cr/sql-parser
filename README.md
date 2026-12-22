@@ -1,14 +1,14 @@
-# querious-sqlparser
+# sql-parser
 
-Standalone pure-Crystal Pratt and recursive-descent SQL lexer, AST, and multi-dialect parser for Querious—playing the same role as Rust's `sqlparser-rs` in the Apache DataFusion ecosystem.
+Standalone, zero-dependency pure-Crystal Pratt and recursive-descent SQL lexer, AST, and multi-dialect parser—the Crystal counterpart to Rust's `sqlparser-rs`.
 
 ## Features
 
+- **Zero dependencies:** Pure Crystal standard library only, with self-contained AST, `DataType`, `TableReference`, `BinaryOp`, `JoinType`, and `EmitMode` definitions under `SqlParser`.
 - **Pluggable SQL dialects:** Ships with `AnsiDialect`, `PostgresDialect`, and `StreamingDialect` behind the `SqlDialect` interface for dialect-specific quoting, operators, and keywords.
-- **Rich SQL grammar:** Parses `SELECT` (CTEs, joins, subqueries, `GROUP BY`, `HAVING`, `QUALIFY`, `WINDOW` / `OVER`, `UNION`/`INTERSECT`/`EXCEPT`, `ORDER BY`, `LIMIT`/`OFFSET`), DML (`INSERT`, `UPDATE`, `DELETE`), DDL (`CREATE TABLE` / `EXTERNAL TABLE` / `VIEW`), `COPY`, and `EXPLAIN [ANALYZE | VERBOSE]`.
-- **Streaming & semi-structured extensions:** Native AST support for `EMIT CHANGES`, streaming window table-valued functions (`TUMBLE`, `HOP`), `INTERVAL` literals, array/struct subscripts, and PostgreSQL/JSON `->` / `->>` operators.
-- **Precise source spans:** Tracks line, column, and byte offset (`Span`) on every `Token` and raises structured `ParseError`s on invalid syntax.
-- **Minimal dependencies:** Depends only on `querious-columnar` for shared `DataType`, `ScalarValue`, and `TableReference` primitives.
+- **Rich SQL grammar:** Parses `SELECT` (CTEs / `WITH RECURSIVE`, joins including `USING`/`NATURAL`/`LEFT SEMI`/`LEFT ANTI`/`CROSS`, subqueries, `VALUES`, `UNNEST`, table functions, `GROUP BY` with `ROLLUP`/`CUBE`/`GROUPING SETS`, `HAVING`, `WINDOW` / `OVER` with frame bounds, `FILTER`, `WITHIN GROUP`, `UNION`/`INTERSECT`/`EXCEPT`, `ORDER BY` with `NULLS FIRST`/`LAST`, `LIMIT`/`OFFSET`), DML (`INSERT`, `DELETE`), DDL (`CREATE TABLE` / `EXTERNAL TABLE` / `VIEW`, `DROP TABLE` / `VIEW`), `COPY`, `SHOW`, `DESCRIBE`, `SET`, and `EXPLAIN [ANALYZE | VERBOSE]`.
+- **Streaming & semi-structured extensions:** Native AST support for `EMIT CHANGES` / `EMIT FINAL` / `EMIT ON WATERMARK`, streaming window table-valued functions (`TUMBLE`, `HOP`), `INTERVAL` literals, array/struct subscripts, and PostgreSQL/JSON `->` / `->>` operators.
+- **Precise source spans:** Tracks line, column, and byte offset (`Span`) on every `Token` and raises structured `SqlParser::ParseError`s on invalid syntax.
 
 ## Installation
 
@@ -16,17 +16,17 @@ Add this to your application's `shard.yml`:
 
 ```yaml
 dependencies:
-  querious-sqlparser:
-    github: querious-cr/sqlparser
+  sql-parser:
+    github: sql-parser-cr/sql-parser
     branch: main
 ```
 
-No external native libraries are required.
+No external shards or native libraries are required.
 
 ## Quick Example
 
 ```crystal
-require "querious-sqlparser"
+require "sql-parser"
 
 sql = <<-SQL
   SELECT region, SUM(amount) AS total
@@ -36,8 +36,8 @@ sql = <<-SQL
   EMIT CHANGES
 SQL
 
-stmt = Querious::SQL::Parser.parse(sql, dialect: Querious::SQL::StreamingDialect.new)
-puts stmt.class # => Querious::SQL::SelectStatement
+stmt = SqlParser::Parser.parse(sql, dialect: SqlParser::StreamingDialect.new)
+puts stmt.class # => SqlParser::QueryStatement
 ```
 
 ## Testing & Benchmarking
