@@ -1178,6 +1178,9 @@ module SqlParser
   #
   # Concrete subtypes are `WildcardItem` and `ExprItem`.
   abstract struct SelectItem
+    # Initializes a `SelectItem` value.
+    def initialize
+    end
   end
 
   # Wildcard projection item: `*` or `qualifier.*`.
@@ -1855,6 +1858,9 @@ module SqlParser
   # Concrete subtypes are `AddColumnAction`, `DropColumnAction`,
   # `RenameTableAction`, and `RenameColumnAction`.
   abstract struct AlterTableAction
+    # Initializes an `AlterTableAction` value.
+    def initialize
+    end
   end
 
   # `ADD [COLUMN] [IF NOT EXISTS] column_def` action inside `ALTER TABLE`.

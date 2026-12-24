@@ -90,8 +90,16 @@ module SqlParser
   # streaming extensions (`::` casts, `ILIKE`, dollar-quoted and `E'...'`
   # strings, JSON/regex operators, `DISTINCT ON`, `RETURNING`, `EMIT`, and
   # streaming window TVFs).
+  #
+  # ```
+  # stmt = SqlParser.parse("SELECT id FROM users", dialect: SqlParser::AnsiDialect.new)
+  # ```
   struct AnsiDialect
     include SqlDialect
+
+    # Creates a new `AnsiDialect` instance.
+    def initialize
+    end
 
     # Returns `"ansi"`.
     def name : String
@@ -105,8 +113,16 @@ module SqlParser
   # `ILIKE`, JSON operators (`->`, `->>`, `#>`, `#>>`, `@>`, `<@`), regex
   # operators (`~`, `~*`, `!~`, `!~*`), `DISTINCT ON`, and DML `RETURNING`,
   # while keeping streaming keywords disabled.
+  #
+  # ```
+  # stmt = SqlParser.parse("SELECT payload->>'id'::INT FROM events", dialect: SqlParser::PostgresDialect.new)
+  # ```
   struct PostgresDialect
     include SqlDialect
+
+    # Creates a new `PostgresDialect` instance.
+    def initialize
+    end
 
     # Returns `"postgres"`.
     def name : String
@@ -160,8 +176,16 @@ module SqlParser
   # In addition to everything in `PostgresDialect`, enables `EMIT CHANGES` /
   # `EMIT FINAL` / `EMIT ON WATERMARK`, streaming window TVFs (`TUMBLE`, `HOP`,
   # `SESSION`), and `WATERMARK FOR col AS expr` in `CREATE TABLE`.
+  #
+  # ```
+  # stmt = SqlParser.parse("SELECT * FROM clicks EMIT CHANGES", dialect: SqlParser::StreamingDialect.new)
+  # ```
   struct StreamingDialect
     include SqlDialect
+
+    # Creates a new `StreamingDialect` instance.
+    def initialize
+    end
 
     # Returns `"streaming"`.
     def name : String
