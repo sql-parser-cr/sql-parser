@@ -1,12 +1,15 @@
 name: sql-parser
-version: 0.1.0
-
+version: 1.0.0
 authors:
   - Stephen Belanger
 
 description: |
   Standalone zero-dependency pure-Crystal Pratt + recursive-descent SQL lexer, AST, and parser
   supporting pluggable dialects (ANSI, Postgres, Streaming/EMIT CHANGES, window TVFs, JSON operators).
+
+homepage: https://github.com/sql-parser-cr/sql-parser
+repository: https://github.com/sql-parser-cr/sql-parser
+documentation: https://sql-parser-cr.github.io/sql-parser
 
 crystal: '>= 1.22.0'
 license: MIT
