@@ -27,7 +27,7 @@ Add this to your application's `shard.yml`:
 dependencies:
   sql-parser:
     github: sql-parser-cr/sql-parser
-    branch: main
+    version: ~> 1.0.0
 ```
 
 Then run `shards install`. No external shards or native libraries are required.
