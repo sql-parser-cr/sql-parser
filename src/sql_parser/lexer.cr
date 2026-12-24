@@ -2,186 +2,307 @@ require "./errors"
 
 module SqlParser
   # Pluggable SQL dialect contract (modeled after `sqlparser-rs`).
+  #
+  # Dialects control which lexical extensions, operators, clauses, and
+  # identifier quoting rules are accepted by `Tokenizer` and `Parser`.
+  # Built-in implementations include `AnsiDialect`, `PostgresDialect`, and
+  # `StreamingDialect`.
+  #
+  # Custom dialects can include `SqlDialect` and override any feature flags:
+  #
+  # ```
+  # struct MySqlLikeDialect
+  #   include SqlParser::SqlDialect
+  #
+  #   def name : String
+  #     "mysql-like"
+  #   end
+  #
+  #   def identifier_quote_char : Char
+  #     '`'
+  #   end
+  # end
+  #
+  # stmt = SqlParser.parse("SELECT `id` FROM `users`", dialect: MySqlLikeDialect.new)
+  # ```
   module SqlDialect
+    # Returns the canonical lowercase name of this dialect (used in error messages).
     abstract def name : String
 
+    # Whether PostgreSQL-style `expr::TYPE` cast syntax is allowed.
     def supports_double_colon_cast? : Bool
       false
     end
 
+    # Whether streaming SQL constructs (`EMIT CHANGES`/`FINAL`/`ON WATERMARK`,
+    # `TUMBLE`/`HOP`/`SESSION` window TVFs, and `WATERMARK FOR ... AS ...`) are enabled.
     def supports_streaming_keywords? : Bool
       false
     end
 
+    # Whether PostgreSQL dollar-quoted strings (`$$...$$`, `$tag$...$tag$`) are allowed.
     def supports_dollar_quotes? : Bool
       false
     end
 
+    # Whether C-style escape string literals (`E'line1\nline2'`) are allowed.
     def supports_escape_strings? : Bool
       false
     end
 
+    # Whether case-insensitive pattern matching (`ILIKE` / `NOT ILIKE`) is allowed.
     def supports_ilike? : Bool
       false
     end
 
+    # Whether PostgreSQL JSON/containment operators (`->`, `->>`, `#>`, `#>>`,
+    # `@>`, `<@`) are allowed.
     def supports_json_operators? : Bool
       false
     end
 
+    # Whether PostgreSQL regular expression operators (`~`, `~*`, `!~`, `!~*`)
+    # are allowed.
     def supports_regex_operators? : Bool
       false
     end
 
+    # Whether `SELECT DISTINCT ON (expr, ...)` is allowed.
     def supports_distinct_on? : Bool
       false
     end
 
+    # Whether DML `RETURNING` clauses (`INSERT`/`UPDATE`/`DELETE ... RETURNING`)
+    # are allowed.
     def supports_returning? : Bool
       false
     end
 
+    # Character used to delimit quoted identifiers (defaults to `'"'`).
     def identifier_quote_char : Char
       '"'
     end
   end
 
+  # Strict ANSI SQL dialect.
+  #
+  # Uses double-quoted identifiers (`"..."`) and disables PostgreSQL and
+  # streaming extensions (`::` casts, `ILIKE`, dollar-quoted and `E'...'`
+  # strings, JSON/regex operators, `DISTINCT ON`, `RETURNING`, `EMIT`, and
+  # streaming window TVFs).
   struct AnsiDialect
     include SqlDialect
 
+    # Returns `"ansi"`.
     def name : String
       "ansi"
     end
   end
 
+  # PostgreSQL-compatible SQL dialect.
+  #
+  # Enables `::` casts, dollar-quoted (`$$...$$`) and `E'...'` escape strings,
+  # `ILIKE`, JSON operators (`->`, `->>`, `#>`, `#>>`, `@>`, `<@`), regex
+  # operators (`~`, `~*`, `!~`, `!~*`), `DISTINCT ON`, and DML `RETURNING`,
+  # while keeping streaming keywords disabled.
   struct PostgresDialect
     include SqlDialect
 
+    # Returns `"postgres"`.
     def name : String
       "postgres"
     end
 
+    # Returns `true`; enables `expr::TYPE` casts.
     def supports_double_colon_cast? : Bool
       true
     end
 
+    # Returns `true`; enables `$$...$$` and `$tag$...$tag$` string literals.
     def supports_dollar_quotes? : Bool
       true
     end
 
+    # Returns `true`; enables `E'...'` C-style escape string literals.
     def supports_escape_strings? : Bool
       true
     end
 
+    # Returns `true`; enables `ILIKE` / `NOT ILIKE`.
     def supports_ilike? : Bool
       true
     end
 
+    # Returns `true`; enables `->`, `->>`, `#>`, `#>>`, `@>`, and `<@`.
     def supports_json_operators? : Bool
       true
     end
 
+    # Returns `true`; enables `~`, `~*`, `!~`, and `!~*`.
     def supports_regex_operators? : Bool
       true
     end
 
+    # Returns `true`; enables `SELECT DISTINCT ON (...)`.
     def supports_distinct_on? : Bool
       true
     end
 
+    # Returns `true`; enables `RETURNING` clauses on DML statements.
     def supports_returning? : Bool
       true
     end
   end
 
+  # Default SQL dialect supporting ANSI SQL, PostgreSQL extensions, and
+  # streaming SQL constructs.
+  #
+  # In addition to everything in `PostgresDialect`, enables `EMIT CHANGES` /
+  # `EMIT FINAL` / `EMIT ON WATERMARK`, streaming window TVFs (`TUMBLE`, `HOP`,
+  # `SESSION`), and `WATERMARK FOR col AS expr` in `CREATE TABLE`.
   struct StreamingDialect
     include SqlDialect
 
+    # Returns `"streaming"`.
     def name : String
       "streaming"
     end
 
+    # Returns `true`; enables `expr::TYPE` casts.
     def supports_double_colon_cast? : Bool
       true
     end
 
+    # Returns `true`; enables `EMIT`, `TUMBLE`/`HOP`/`SESSION` TVFs, and `WATERMARK FOR`.
     def supports_streaming_keywords? : Bool
       true
     end
 
+    # Returns `true`; enables `$$...$$` and `$tag$...$tag$` string literals.
     def supports_dollar_quotes? : Bool
       true
     end
 
+    # Returns `true`; enables `E'...'` C-style escape string literals.
     def supports_escape_strings? : Bool
       true
     end
 
+    # Returns `true`; enables `ILIKE` / `NOT ILIKE`.
     def supports_ilike? : Bool
       true
     end
 
+    # Returns `true`; enables `->`, `->>`, `#>`, `#>>`, `@>`, and `<@`.
     def supports_json_operators? : Bool
       true
     end
 
+    # Returns `true`; enables `~`, `~*`, `!~`, and `!~*`.
     def supports_regex_operators? : Bool
       true
     end
 
+    # Returns `true`; enables `SELECT DISTINCT ON (...)`.
     def supports_distinct_on? : Bool
       true
     end
 
+    # Returns `true`; enables `RETURNING` clauses on DML statements.
     def supports_returning? : Bool
       true
     end
   end
 
+  # Lexical token kind produced by `Tokenizer`.
   enum TokenKind : UInt8
+    # Unquoted identifier or SQL keyword.
     Ident
+    # Delimited/quoted identifier (e.g. `"my_col"`).
     QuotedIdent
+    # Integer literal (decimal or `0x` hexadecimal).
     IntLiteral
+    # Floating-point literal (e.g. `3.14`, `.5`, `1e-3`).
     FloatLiteral
+    # String literal (`'...'`, `E'...'`, or `$$...$$`).
     StringLiteral
+    # Hexadecimal string literal (`X'DEADBEEF'`).
     HexStringLiteral
+    # Bit string literal (`B'1010'`).
     BitStringLiteral
+    # Positional or anonymous parameter placeholder (`$1`, `?`).
     Placeholder
+    # `+`
     Plus
+    # `-`
     Minus
+    # `*`
     Star
+    # `/`
     Slash
+    # `%`
     Percent
+    # `||`
     Concat
+    # `&`
     Ampersand
+    # `|`
     Pipe
+    # `^`
     Caret
+    # `~` (bitwise NOT or regex match)
     Tilde
+    # `~*` (case-insensitive regex match)
     TildeStar
+    # `!~` (negated regex match)
     NotTilde
+    # `!~*` (negated case-insensitive regex match)
     NotTildeStar
+    # `<<`
     ShiftLeft
+    # `>>`
     ShiftRight
+    # `=`
     Eq
+    # `!=` or `<>`
     Neq
+    # `<`
     Lt
+    # `<=`
     Lte
+    # `>`
     Gt
+    # `>=`
     Gte
+    # `(`
     LParen
+    # `)`
     RParen
+    # `[`
     LBracket
+    # `]`
     RBracket
+    # `,`
     Comma
+    # `.`
     Dot
+    # `;`
     Semicolon
+    # `::`
     DoubleColon
+    # `->`
     Arrow
+    # `->>`
     DoubleArrow
+    # `#>`
     HashArrow
+    # `#>>`
     HashDoubleArrow
+    # `@>`
     AtGt
+    # `<@`
     LtAt
+    # End-of-input sentinel token.
     Eof
   end
 
@@ -370,6 +491,8 @@ module SqlParser
     Work
     Zone
 
+    # Returns `true` if this keyword introduces a SQL clause or operator that
+    # cannot be consumed as an implicit (unaliased `AS`-omitted) alias.
     def clause_keyword? : Bool
       case self
       when .from?, .where?, .group?, .having?, .order?, .limit?, .offset?,
@@ -384,6 +507,8 @@ module SqlParser
       end
     end
 
+    # Returns `true` if this keyword is reserved in expression prefix position
+    # and cannot be parsed as a bare identifier.
     def reserved_expr_keyword? : Bool
       case self
       when .select?, .from?, .where?, .group?, .having?, .order?, .limit?,
@@ -411,6 +536,8 @@ module SqlParser
       true
     end
 
+    # Classifies an ASCII byte slice of length `len` into a `Keyword` without
+    # allocating, returning `Keyword::None` for non-keyword identifiers.
     def self.lookup(ptr : Pointer(UInt8), len : Int32) : Keyword
       return Keyword::None if len < 2 || len > 17
       # Fast uppercase of first byte
@@ -739,18 +866,24 @@ module SqlParser
     end
   end
 
-  # Compact value-type Token storing a zero-copy slice into the source SQL string
-  # plus a pre-classified Keyword enum for O(1) keyword checks.
+  # Compact value-type token storing a zero-copy slice into the source SQL string,
+  # a pre-classified `Keyword` enum for O(1) keyword checks, and an exact `Span`.
   struct Token
+    # Lexical category of this token.
     getter kind : TokenKind
+    # Pre-classified SQL keyword (or `Keyword::None` for non-keywords / quoted identifiers).
     getter keyword : Keyword
+    # Exact 1-based line, column, and byte offset where this token starts.
     getter span : Span
+    # 0-based byte offset into the source SQL string.
     getter offset : Int32
+    # Byte length of this token in the source SQL string.
     getter length : Int32
 
     @src : String
     @materialized : String?
 
+    # Creates a zero-copy token referencing `@src[@offset, @length]`.
     def initialize(
       @kind : TokenKind,
       @src : String,
@@ -762,7 +895,7 @@ module SqlParser
     )
     end
 
-    # Backwards-compatible convenience initializer
+    # Convenience initializer creating a token from an already-materialized `text` string.
     def initialize(@kind : TokenKind, text : String, @span : Span, @keyword : Keyword = Keyword::None)
       @src = text
       @offset = 0
@@ -770,10 +903,14 @@ module SqlParser
       @materialized = text
     end
 
+    # Returns `true` if this token owns a materialized string (for example,
+    # an unescaped string literal or quoted identifier containing doubled quotes).
     def materialized? : Bool
       !@materialized.nil?
     end
 
+    # Returns the string text of this token (unescaped for string literals and
+    # quoted identifiers).
     def text : String
       if m = @materialized
         m
@@ -784,11 +921,14 @@ module SqlParser
       end
     end
 
+    # Returns `true` if this token is an unquoted identifier matching `kw`.
     @[AlwaysInline]
     def keyword?(kw : Keyword) : Bool
       @kind.ident? && @keyword == kw
     end
 
+    # Returns `true` if this token is an unquoted identifier matching `kw`
+    # (ASCII case-insensitive).
     def keyword?(kw : String) : Bool
       return false unless @kind.ident?
       return false unless @length == kw.bytesize
@@ -806,6 +946,8 @@ module SqlParser
       true
     end
 
+    # Returns `true` if the token's raw bytes match the uppercase ASCII string
+    # `upper` case-insensitively without allocating.
     @[AlwaysInline]
     def text_equals_ascii_ci?(upper : String) : Bool
       return false unless @length == upper.bytesize
@@ -841,10 +983,12 @@ module SqlParser
       acc
     end
 
+    # Parses the token text as a `Float64`.
     def to_f64 : Float64
       text.to_f64
     end
 
+    # Formats this token as `Kind("text")`.
     def to_s(io : IO) : Nil
       io << @kind << '(' << text.inspect << ')'
     end
@@ -852,14 +996,22 @@ module SqlParser
 
   # Ultra-compact 16-byte token used internally by `Parser.parse` for minimal
   # memory footprint, L1 cache locality, and reduced GC pressure.
-  # Exact `line:col` spans are computed on-demand only when a `ParseError` is raised.
+  #
+  # Exact `line:col` spans are computed on-demand via `SqlParser.span_at` only
+  # when a `ParseError` is raised.
   struct LexToken
+    # Lexical category of this token.
     getter kind : TokenKind
+    # Pre-classified SQL keyword (or `Keyword::None`).
     getter keyword : Keyword
+    # 0-based byte offset into the source SQL string.
     getter offset : Int32
+    # Byte length of this token in the source SQL string.
     getter length : Int32
-    getter unescaped_idx : Int32 # -1 if slice directly from source, >= 0 index into unescaped pool
+    # Index into the unescaped-string side pool, or `-1` when sliced directly from source.
+    getter unescaped_idx : Int32
 
+    # Creates a compact `LexToken`.
     def initialize(
       @kind : TokenKind,
       @offset : Int32,
@@ -869,13 +1021,16 @@ module SqlParser
     )
     end
 
+    # Returns `true` if this token is an unquoted identifier matching `kw`.
     @[AlwaysInline]
     def keyword?(kw : Keyword) : Bool
       @kind.ident? && @keyword == kw
     end
   end
 
-  # Helper to compute exact `line:col` Span from a byte offset (only called on parse errors).
+  # Computes a 1-based `line:col` `Span` for the given byte `offset` in `src`.
+  #
+  # Used on demand when raising a `ParseError` from compact `LexToken` streams.
   def self.span_at(src : String, offset : Int32) : Span
     ptr = src.to_unsafe
     limit = Math.min(offset, src.bytesize)
@@ -894,7 +1049,24 @@ module SqlParser
 
   # Stack-allocated, high-throughput SQL tokenizer operating directly on raw UTF-8 bytes
   # and tracking exact `line:col` spans without per-character boxing.
+  #
+  # Supports single-line (`-- ...`) and nested block (`/* ... /* ... */ ... */`)
+  # comments, decimal/hex/scientific numeric literals, single-quoted, `E'...'`
+  # escape, dollar-quoted (`$$...$$`, `$tag$...$tag$`), hex (`X'...'`), and bit
+  # (`B'...'`) strings, dialect-configured quoted identifiers, positional
+  # placeholders (`$1`, `?`), and ANSI/PostgreSQL operators.
+  #
+  # ```
+  # tokenizer = SqlParser::Tokenizer.new(
+  #   "SELECT id, payload->>'tier' FROM users WHERE id = $1",
+  #   dialect: SqlParser::PostgresDialect.new
+  # )
+  # tokens = tokenizer.tokenize
+  # tokens.first.keyword?(SqlParser::Keyword::Select) # => true
+  # tokens.last.kind                                  # => SqlParser::TokenKind::Eof
+  # ```
   struct Tokenizer
+    # Active SQL dialect governing lexical rules (e.g. `::`, dollar quotes, `E'...'`, identifier quotes).
     getter dialect : SqlDialect
 
     @src : String
@@ -904,6 +1076,7 @@ module SqlParser
     @line : Int32
     @line_start : Int32
 
+    # Creates a new `Tokenizer` for the given SQL string `src` and `dialect`.
     def initialize(@src : String, @dialect : SqlDialect = StreamingDialect.new)
       @ptr = @src.to_unsafe
       @len = @src.bytesize
@@ -912,6 +1085,16 @@ module SqlParser
       @line_start = 0
     end
 
+    # Tokenizes the entire input SQL string into an array of `Token` values
+    # terminated by a `TokenKind::Eof` sentinel.
+    #
+    # Raises `ParseError` on unterminated strings, comments, or identifiers,
+    # invalid numeric literals, or syntax disallowed by `dialect`.
+    #
+    # ```
+    # tokens = SqlParser::Tokenizer.new("SELECT 1 + 2").tokenize
+    # tokens.map(&.text) # => ["SELECT", "1", "+", "2", ""]
+    # ```
     def tokenize : Array(Token)
       tokens = Array(Token).new(Math.max(16, @len // 5))
       loop do
@@ -926,7 +1109,9 @@ module SqlParser
     end
 
     # High-throughput compact tokenization returning 16-byte pointer-free `LexToken`s
-    # and an optional unescaped-string side table (nil for 99% of queries).
+    # and an optional unescaped-string side table (`nil` when no token required unescaping).
+    #
+    # The returned tuple can be passed directly to `Parser.new`.
     def tokenize_compact : {Array(LexToken), Array(String)?}
       tokens = Array(LexToken).new(Math.max(16, @len // 5))
       unescaped : Array(String)? = nil

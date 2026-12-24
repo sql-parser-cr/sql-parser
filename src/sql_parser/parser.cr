@@ -2,18 +2,58 @@ require "./lexer"
 require "./ast"
 
 module SqlParser
-  # Convenience top-level entrypoint delegating to `SqlParser::Parser.parse`.
+  # Parses a single SQL statement into an AST `Statement`.
+  #
+  # Accepts an optional trailing semicolon and raises `ParseError` if any
+  # unexpected trailing tokens remain or if syntax violates `dialect`.
+  # Defaults to `StreamingDialect`.
+  #
+  # ```
+  # stmt = SqlParser.parse("SELECT id, name FROM users WHERE active = TRUE")
+  # query = stmt.as(SqlParser::QueryStatement).query
+  # query.select.projection.size # => 2
+  #
+  # # Enforce strict ANSI SQL rules
+  # ansi_stmt = SqlParser.parse(
+  #   "SELECT CAST(id AS BIGINT) FROM users",
+  #   dialect: SqlParser::AnsiDialect.new
+  # )
+  # ```
   def self.parse(sql : String, dialect : SqlDialect = StreamingDialect.new) : Statement
     Parser.parse(sql, dialect)
   end
 
-  # Parse one or more semicolon-separated SQL statements.
+  # Parses one or more semicolon-separated SQL statements into an `Array(Statement)`.
+  #
+  # Empty statements (consecutive or leading/trailing semicolons) are skipped.
+  # Raises `ParseError` if two statements are not separated by `;` or if any
+  # statement contains invalid syntax for `dialect`.
+  #
+  # ```
+  # stmts = SqlParser.parse_statements(<<-SQL, dialect: SqlParser::PostgresDialect.new)
+  #   BEGIN;
+  #   UPDATE accounts SET balance = balance - 10 WHERE id = 1 RETURNING balance;
+  #   COMMIT;
+  # SQL
+  # stmts.size # => 3
+  # ```
   def self.parse_statements(sql : String, dialect : SqlDialect = StreamingDialect.new) : Array(Statement)
     Parser.parse_statements(sql, dialect)
   end
 
   # Stack-allocated, zero-overhead Pratt + recursive-descent SQL parser
   # operating directly over pointer-free 16-byte `LexToken`s.
+  #
+  # Most callers use the high-level `SqlParser.parse` or `SqlParser.parse_statements`
+  # helpers. Instantiate `Parser` directly when parsing standalone fragments
+  # (via `#parse_query` or `#parse_expr`) or when reusing tokens from `Tokenizer`.
+  #
+  # ```
+  # tokens = SqlParser::Tokenizer.new("a + b * 2").tokenize
+  # parser = SqlParser::Parser.new(tokens)
+  # expr = parser.parse_expr
+  # expr.as(SqlParser::SqlBinary).op # => SqlParser::BinaryOp::Add
+  # ```
   struct Parser
     @src : String
     @tokens : Array(LexToken)
@@ -23,6 +63,9 @@ module SqlParser
     @pos : Int32
     @dialect : SqlDialect
 
+    # Tokenizes and parses a single SQL statement with an optional trailing semicolon.
+    #
+    # Raises `ParseError` on syntax errors, dialect violations, or trailing tokens.
     def self.parse(sql : String, dialect : SqlDialect = StreamingDialect.new) : Statement
       tokens, unescaped = Tokenizer.new(sql, dialect).tokenize_compact
       parser = new(sql, tokens, unescaped, dialect)
@@ -35,6 +78,9 @@ module SqlParser
       stmt
     end
 
+    # Tokenizes and parses zero or more semicolon-separated SQL statements.
+    #
+    # Raises `ParseError` on syntax errors, dialect violations, or missing `;` separators.
     def self.parse_statements(sql : String, dialect : SqlDialect = StreamingDialect.new) : Array(Statement)
       tokens, unescaped = Tokenizer.new(sql, dialect).tokenize_compact
       parser = new(sql, tokens, unescaped, dialect)
@@ -54,12 +100,14 @@ module SqlParser
       stmts
     end
 
+    # Creates a parser directly from the compact token stream returned by `Tokenizer#tokenize_compact`.
     def initialize(@src : String, @tokens : Array(LexToken), @unescaped : Array(String)?, @dialect : SqlDialect = StreamingDialect.new)
       @ptr = @tokens.to_unsafe
       @last_idx = @tokens.size - 1
       @pos = 0
     end
 
+    # Creates a parser from a standard `Array(Token)` returned by `Tokenizer#tokenize`.
     def initialize(tokens : Array(Token), @dialect : SqlDialect = StreamingDialect.new)
       @src = ""
       pool = Array(String).new(tokens.size)
@@ -75,27 +123,34 @@ module SqlParser
       @pos = 0
     end
 
+    # Returns `true` if the parser cursor is at the `TokenKind::Eof` sentinel.
     @[AlwaysInline]
     def eof? : Bool
       @ptr[@pos].kind.eof?
     end
 
+    # Returns the `LexToken` at the current cursor position without advancing.
     @[AlwaysInline]
     def current : LexToken
       @ptr[@pos]
     end
 
+    # Looks ahead `offset` tokens from the current position, clamping to the
+    # trailing `Eof` token if `offset` extends past the end of the stream.
     @[AlwaysInline]
     def peek(offset : Int32 = 1) : LexToken
       idx = @pos + offset
       idx <= @last_idx ? @ptr[idx] : @ptr[@last_idx]
     end
 
+    # Advances past the current token if it is a semicolon (`;`).
     @[AlwaysInline]
     def consume_optional_semicolon : Nil
       advance if @ptr[@pos].kind.semicolon?
     end
 
+    # Materializes the text of `tok`, reading from the unescaped side pool or
+    # slicing the source SQL string.
     @[AlwaysInline]
     def tok_text(tok : LexToken) : String
       if tok.unescaped_idx >= 0
@@ -107,10 +162,12 @@ module SqlParser
       end
     end
 
+    # Computes the 1-based `line:col` `Span` for `tok` in the source SQL string.
     def tok_span(tok : LexToken) : Span
       SqlParser.span_at(@src, tok.offset)
     end
 
+    # Parses an integer literal `LexToken` (decimal or `0x` hex) into an `Int64`.
     def tok_to_i64(tok : LexToken) : Int64
       if tok.unescaped_idx >= 0
         return @unescaped.not_nil![tok.unescaped_idx].to_i64
@@ -129,11 +186,14 @@ module SqlParser
       acc
     end
 
+    # Parses a float literal `LexToken` into a `Float64`.
     @[AlwaysInline]
     def tok_to_f64(tok : LexToken) : Float64
       tok_text(tok).to_f64
     end
 
+    # Returns `true` if `tok`'s text matches the uppercase ASCII string `upper`
+    # case-insensitively without allocating.
     @[AlwaysInline]
     def tok_text_equals_ascii_ci?(tok : LexToken, upper : String) : Bool
       if tok.unescaped_idx >= 0
@@ -152,6 +212,19 @@ module SqlParser
       true
     end
 
+    # Parses a single top-level SQL `Statement` starting at the current token.
+    #
+    # Dispatches `EXPLAIN`, DDL (`CREATE`, `DROP`, `ALTER`), DML (`INSERT`,
+    # `UPDATE`, `DELETE`, `TRUNCATE`), transaction control (`BEGIN`, `START`,
+    # `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`), utility commands (`COPY`,
+    # `SHOW`, `DESCRIBE`/`DESC`, `SET`), and falls back to `QueryStatement`
+    # for `SELECT`, `WITH`, `VALUES`, and parenthesized queries.
+    #
+    # ```
+    # tokens = SqlParser::Tokenizer.new("CREATE SCHEMA IF NOT EXISTS analytics").tokenize
+    # stmt = SqlParser::Parser.new(tokens).parse_statement
+    # stmt.as(SqlParser::CreateSchemaStatement).name # => "analytics"
+    # ```
     def parse_statement : Statement
       tok = current
       if tok.kind.ident?
@@ -192,6 +265,18 @@ module SqlParser
       QueryStatement.new(parse_query)
     end
 
+    # Parses a complete SQL `Query` (`[WITH ...] SELECT | VALUES | (query)`,
+    # chained set operations, `ORDER BY`, `LIMIT`/`OFFSET` or `FETCH FIRST|NEXT`,
+    # `FOR UPDATE|SHARE`, and optional streaming `EMIT` mode).
+    #
+    # ```
+    # tokens = SqlParser::Tokenizer.new(
+    #   "SELECT id FROM events ORDER BY id DESC FETCH FIRST 10 ROWS ONLY"
+    # ).tokenize
+    # query = SqlParser::Parser.new(tokens).parse_query
+    # query.limit            # => 10_i64
+    # query.fetch_with_ties? # => false
+    # ```
     def parse_query : Query
       ctes = EMPTY_CTES
       recursive = false
@@ -1376,6 +1461,32 @@ module SqlParser
     # ------------------------------------------------------------------
     # Pratt Expression Parser
     # ------------------------------------------------------------------
+
+    # Parses a SQL expression using Pratt precedence climbing starting at
+    # minimum binding power `min_prec`.
+    #
+    # Operator precedence levels (lowest to highest):
+    # - `10`: `OR`
+    # - `20`: `AND`
+    # - `30`: prefix `NOT`
+    # - `40`: comparisons (`=`, `!=`, `<`, `<=`, `>`, `>=`), quantified comparisons
+    #   (`ANY`/`SOME`/`ALL`), `IS [NOT] NULL|TRUE|FALSE|UNKNOWN|DISTINCT FROM`,
+    #   `BETWEEN`, `LIKE`/`ILIKE`, `SIMILAR TO`, `IN`, regex (`~`, `~*`, `!~`, `!~*`),
+    #   containment (`@>`, `<@`)
+    # - `45`..`48`: bitwise `|`, `^`, `&`, `<<`, `>>`
+    # - `50`: `+`, `-`, `||`
+    # - `60`: `*`, `/`, `%`
+    # - `70`: unary `+`, `-`, `~`
+    # - `75`: JSON extraction (`->`, `->>`, `#>`, `#>>`)
+    # - `78`: `AT TIME ZONE`
+    # - `80`: PostgreSQL `::` cast
+    # - `85`: subscript `[index]`
+    #
+    # ```
+    # tokens = SqlParser::Tokenizer.new("amount > 100 AND status IN ('open', 'pending')").tokenize
+    # expr = SqlParser::Parser.new(tokens).parse_expr
+    # expr.as(SqlParser::SqlBinary).op # => SqlParser::BinaryOp::And
+    # ```
     def parse_expr(min_prec : Int32 = 0) : SqlExpr
       left = parse_prefix
 
